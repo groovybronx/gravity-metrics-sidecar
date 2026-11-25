@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Context &amp; Metrics</title>
+    <script src="/preload.js"></script>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="header">
+        <div class="header-top">
+          <div class="title-block">
+            <h1 id="conv-title" class="conv-title">Context &amp; Metrics</h1>
+            <div class="subline">
+              <span id="run-status" class="status-text">Connecting</span>
+              <span class="sep" aria-hidden="true">·</span>
+              <span id="model-name" class="mono-inline">No model</span>
+            </div>
+          </div>
+          <button
+            id="refresh-btn"
+            type="button"
+            class="icon-btn"
+            title="Refresh metrics"
+            aria-label="Refresh metrics"
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65" />
+              <path d="M13.5 2.5v2.75h-2.75" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="controls-row">
+          <select
+            id="conv-select"
+            class="select"
+            aria-label="Select conversation"
+          >
+            <option value="">Current conversation</option>
+          </select>
+        </div>
+
+        <nav class="tabs" role="tablist" aria-label="Metrics views">
+          <button
+            type="button"
+            role="tab"
+            class="tab active"
+            data-tab="overview"
+            aria-selected="true"
+          >
+            Overview
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            data-tab="tools"
+            aria-selected="false"
+          >
+            Tools <span id="tab-tools-count" class="tab-num">0</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            data-tab="subagents"
+            aria-selected="false"
+          >
+            Subagents <span id="tab-subagents-count" class="tab-num">0</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            data-tab="system"
+            aria-selected="false"
+          >
+            System <span id="tab-system-count" class="tab-num">0</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            data-tab="conversations"
+            aria-selected="false"
+          >
+            Chats <span id="tab-convs-count" class="tab-num">0</span>
+          </button>
+        </nav>
+      </header>
+
+      <main class="main">
+        <div id="error-banner" class="banner hidden" role="alert"></div>
+
+        <section id="tab-overview" class="tab-panel active" role="tabpanel">
+          <section class="section hero-metric">
+            <div class="hero-metric-top">
+              <div class="hero-figure-group">
+                <span id="ctx-percent" class="hero-figure">0.0%</span>
+                <span class="hero-caption">of context window used</span>
+              </div>
+              <div class="hero-right">
+                <span id="ctx-ratio" class="mono-inline">0 / 1,000,000</span>
+                <span id="cache-hit" class="muted-inline">Cache hit 0%</span>
+              </div>
+            </div>
+
+            <div class="gauge-track" aria-hidden="true">
+              <div
+                id="ctx-bar-cache"
+                class="gauge-seg gauge-cache"
+                style="width: 0%"
+              ></div>
+              <div
+                id="ctx-bar-input"
+                class="gauge-seg gauge-input"
+                style="width: 0%"
+              ></div>
+            </div>
+
+            <div class="legend">
+              <span class="legend-item">
+                <i class="dot dot-cache" aria-hidden="true"></i>
+                <span>Cache read</span>
+                <strong id="cur-cache" class="tnum">0</strong>
+              </span>
+              <span class="legend-item">
+                <i class="dot dot-input" aria-hidden="true"></i>
+                <span>Uncached input</span>
+                <strong id="cur-input" class="tnum">0</strong>
+              </span>
+              <span class="legend-item">
+                <i class="dot dot-output" aria-hidden="true"></i>
+                <span>Last output</span>
+                <strong id="cur-output" class="tnum">0</strong>
+              </span>
+            </div>
+          </section>
+
+          <section class="stat-strip" aria-label="Session totals">
+            <div class="stat-cell stat-cell--total">
+              <span class="stat-label">Total tokens</span>
+              <span id="kpi-total" class="stat-value">0</span>
+              <span id="kpi-in-out" class="stat-sub">0 in, 0 out</span>
+            </div>
+            <div class="stat-cell stat-cell--cache">
+              <span class="stat-label">Cache read</span>
+              <span id="kpi-cache" class="stat-value">0</span>
+              <span id="kpi-cache-rate" class="stat-sub">0% hit rate</span>
+            </div>
+            <div class="stat-cell stat-cell--steps">
+              <span class="stat-label">Turns &amp; steps</span>
+              <span id="kpi-steps" class="stat-value">0</span>
+              <span id="kpi-turns" class="stat-sub">0 user, 0 model</span>
+            </div>
+            <div class="stat-cell stat-cell--tools">
+              <span class="stat-label">Tool calls</span>
+              <span id="kpi-tools" class="stat-value">0</span>
+              <span id="kpi-duration" class="stat-sub">0s elapsed</span>
+            </div>
+          </section>
+
+          <section class="section quota-section">
+            <div class="section-head">
+              <h2 class="section-title">Usage quota</h2>
+              <span id="quota-plan" class="quota-plan-badge hidden"></span>
+            </div>
+            <div id="quota-content" class="quota-content">
+              <p class="empty-note">Loading quota…</p>
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">Context growth per step</h2>
+              <span id="chart-steps-label" class="muted-inline">0 steps</span>
+            </div>
+            <div id="chart-container" class="chart-container">
+              <p class="empty-note">Waiting for planner steps…</p>
+            </div>
+            <div class="legend chart-legend">
+              <span class="legend-item">
+                <i class="dot dot-cache" aria-hidden="true"></i>
+                <span>Cache read</span>
+              </span>
+              <span class="legend-item">
+                <i class="dot dot-input" aria-hidden="true"></i>
+                <span>Uncached input</span>
+              </span>
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">Session metadata</h2>
+              <span id="cs-status" class="muted-inline"
+                >ConversationService</span
+              >
+            </div>
+            <dl id="meta-list" class="meta-list"></dl>
+          </section>
+        </section>
+
+        <section id="tab-tools" class="tab-panel" role="tabpanel">
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">Tool breakdown</h2>
+              <span id="tools-total-label" class="muted-inline">0 calls</span>
+            </div>
+            <div id="tools-list" class="bar-list">
+              <p class="empty-note">No tool calls recorded yet.</p>
+            </div>
+          </section>
+        </section>
+
+        <section id="tab-subagents" class="tab-panel" role="tabpanel">
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">Child conversations &amp; subagents</h2>
+            </div>
+            <div id="subagents-list" class="flat-list">
+              <p class="empty-note">
+                No subagents invoked in this conversation.
+              </p>
+            </div>
+          </section>
+        </section>
+
+        <section id="tab-system" class="tab-panel" role="tabpanel">
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">Initial context footprint</h2>
+              <span id="sys-base-tokens" class="mono-inline strong">—</span>
+            </div>
+            <dl id="sys-estimate-meta" class="meta-list"></dl>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">System &amp; metadata injections</h2>
+              <span id="sys-injections-count" class="muted-inline">0</span>
+            </div>
+            <div id="sys-injections-list" class="flat-list">
+              <p class="empty-note">No system injections recorded.</p>
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">Active rules</h2>
+              <span id="sys-rules-count" class="muted-inline">0</span>
+            </div>
+            <div id="sys-rules-list" class="flat-list">
+              <p class="empty-note">No rule files found.</p>
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">Skills &amp; MCP servers</h2>
+              <span id="sys-sources-summary" class="muted-inline"
+                >0 skills, 0 MCP</span
+              >
+            </div>
+            <div id="sys-mcp-list" class="flat-list"></div>
+            <div id="sys-skills-list" class="flat-list"></div>
+          </section>
+        </section>
+
+        <section id="tab-conversations" class="tab-panel" role="tabpanel">
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">Recent conversations</h2>
+              <span id="convs-source" class="muted-inline"></span>
+            </div>
+            <div id="convs-list" class="flat-list">
+              <p class="empty-note">Loading conversations…</p>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

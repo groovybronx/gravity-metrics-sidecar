@@ -1,0 +1,9 @@
+{
+  "name": "gravity-metrics-sidecar",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Antigravity sidecar for real-time context window, token, tool, subagent, and conversation metrics.",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
