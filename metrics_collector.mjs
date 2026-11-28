@@ -1,19 +1,66 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 
 const MODEL_CONTEXT_LIMITS = [
-  [/gemini-4|gemini-3|gemini-2\.5|gemini-2\.0|gemini-1\.5/i, 1_000_000],
-  [
-    /claude-3\.5|claude-3\.7|claude-4|claude-sonnet|claude-opus|claude-haiku/i,
-    200_000,
-  ],
-  [/gpt-4o|gpt-4\.1|o1|o3|o4/i, 128_000],
+  [/gemini-(?:1\.5|2\.0|2\.5|3|4)/i, 1_000_000],
+  [/claude-(?:3\.5|3\.7|4|sonnet|opus|haiku)/i, 200_000],
+  [/gpt-4\.1/i, 1_047_576],
+  [/\b(?:o1|o3|o4)(?:-|\b)/i, 200_000],
+  [/gpt-4o/i, 128_000],
 ];
 
 const DEFAULT_CONTEXT_LIMIT = 1_000_000;
+const MAX_INJECTION_CONTENT_LENGTH = 4000;
+const MAX_INJECTIONS_COUNT = 100;
+const MAX_ACTIVE_STEP_GAP_MS = 300_000;
+const TRANSCRIPT_CACHE_MAX = 50;
+const CHILD_CACHE_MAX = 100;
+const TTL_CACHE_MS = 30_000;
+
+const TAGGED_INJECTION_RE =
+  /<(SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>([\s\S]*?)<\/\1>/g;
+const USER_REQUEST_RE = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/g;
+const USER_REQUEST_SINGLE_RE = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/;
+const EFFORT_SUFFIX_RE =
+  /\s*\((?:low|medium|high|xhigh|extra\s*high|minimal|max)\)\s*$/i;
+
+let appDataDirsCache = null;
+const transcriptMetricsCache = new Map();
+const childSummaryCache = new Map();
+let userQuotaCache = null;
+const contextSourcesCache = new Map();
+
+/**
+ * Reset all module-level caches (intended for unit tests).
+ */
+export function resetCachesForTest() {
+  appDataDirsCache = null;
+  transcriptMetricsCache.clear();
+  childSummaryCache.clear();
+  userQuotaCache = null;
+  contextSourcesCache.clear();
+}
+
+/**
+ * Insert or update an entry in a bounded LRU Map.
+ * @param {Map<string, unknown>} cache
+ * @param {string} key
+ * @param {unknown} value
+ * @param {number} maxSize
+ */
+function setBoundedCache(cache, key, value, maxSize) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxSize) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
 
 /**
  * Infer the context window token limit from a model identifier.
@@ -31,36 +78,74 @@ export function inferContextLimit(model) {
 /**
  * Safely list directory entries without throwing on missing/unreadable dirs.
  * @param {string} dirPath
+ * @param {string[] | null} [warnings]
  * @returns {string[]}
  */
-function safeReaddir(dirPath) {
+function safeReaddir(dirPath, warnings = null) {
   try {
     return readdirSync(dirPath);
-  } catch {
+  } catch (err) {
+    if (warnings && err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+      warnings.push(
+        `Failed to read directory ${dirPath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     return [];
+  }
+}
+
+/**
+ * Read an optional UTF-8 file, ignoring ENOENT and recording other errors as warnings.
+ * @param {string} filePath
+ * @param {string[]} warnings
+ * @returns {string | null}
+ */
+function readOptionalFile(filePath, warnings) {
+  try {
+    return readFileSync(filePath, "utf-8");
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      warnings.push(
+        `Failed to read ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return null;
   }
 }
 
 /**
  * Locate Antigravity app data directories containing a `brain/` folder.
  * Uses ANTIGRAVITY_EXECUTABLE_DATA_DIR when running under a language server.
+ * Memoized per ANTIGRAVITY_EXECUTABLE_DATA_DIR value.
  * @returns {string[]}
  */
 export function findAppDataDirs() {
-  const dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  if (dataDir) {
-    for (let d = dataDir; d !== dirname(d); d = dirname(d)) {
+  const envKey = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ?? "";
+  if (appDataDirsCache && appDataDirsCache.envKey === envKey) {
+    return appDataDirsCache.dirs;
+  }
+
+  let dirs;
+  if (envKey) {
+    dirs = [];
+    for (let d = envKey; d !== dirname(d); d = dirname(d)) {
       if (basename(d) !== "sidecar_data") continue;
       const appData = dirname(d);
-      return existsSync(join(appData, "brain")) ? [appData] : [];
+      if (existsSync(join(appData, "brain"))) {
+        dirs = [appData];
+      }
+      break;
     }
-    return [];
+  } else {
+    const root = join(homedir(), ".gemini");
+    dirs = safeReaddir(root)
+      .sort()
+      .map((name) => join(root, name))
+      .filter((candidate) => existsSync(join(candidate, "brain")));
   }
-  const root = join(homedir(), ".gemini");
-  return safeReaddir(root)
-    .sort()
-    .map((name) => join(root, name))
-    .filter((candidate) => existsSync(join(candidate, "brain")));
+
+  appDataDirsCache = { envKey, dirs };
+  return dirs;
 }
 
 /**
@@ -102,33 +187,52 @@ export function estimateTokens(text) {
 
 /**
  * Extract XML-like system tags (<SYSTEM_MESSAGE>, <ADDITIONAL_METADATA>, <USER_SETTINGS_CHANGE>)
- * from a transcript step content string.
+ * from a transcript step content string after stripping <USER_REQUEST> blocks.
  * @param {string} content
  * @param {number | null} stepIndex
  * @param {string | null} createdAt
- * @returns {Array<{ tag: string, stepIndex: number | null, createdAt: string | null, content: string, estimatedTokens: number }>}
+ * @returns {Array<{ tag: string, stepIndex: number | null, createdAt: string | null, content: string, truncated: boolean, originalLength: number, estimatedTokens: number }>}
  */
 export function extractTaggedInjections(content, stepIndex, createdAt) {
   if (!content || typeof content !== "string") return [];
-  const tags = [
-    "SYSTEM_MESSAGE",
-    "ADDITIONAL_METADATA",
-    "USER_SETTINGS_CHANGE",
-  ];
+  USER_REQUEST_RE.lastIndex = 0;
+  const stripped = content.replace(USER_REQUEST_RE, "");
+  TAGGED_INJECTION_RE.lastIndex = 0;
   const results = [];
-  const pattern = new RegExp(`<(${tags.join("|")})>([\\s\\S]*?)<\\/\\1>`, "g");
-  for (const match of content.matchAll(pattern)) {
+  for (const match of stripped.matchAll(TAGGED_INJECTION_RE)) {
     const body = match[2].trim();
     if (!body) continue;
+    const originalLength = body.length;
+    const truncated = originalLength > MAX_INJECTION_CONTENT_LENGTH;
+    const finalContent = truncated
+      ? body.slice(0, MAX_INJECTION_CONTENT_LENGTH)
+      : body;
     results.push({
       tag: match[1],
       stepIndex,
       createdAt,
-      content: body,
+      content: finalContent,
+      truncated,
+      originalLength,
       estimatedTokens: estimateTokens(body),
     });
   }
   return results;
+}
+
+/**
+ * Extract the user's request text from step-0 USER_INPUT content without system/metadata tags.
+ * @param {string} content
+ * @returns {string}
+ */
+function extractUserRequestText(content) {
+  if (!content || typeof content !== "string") return "";
+  const match = USER_REQUEST_SINGLE_RE.exec(content);
+  if (match) {
+    return match[1].trim();
+  }
+  TAGGED_INJECTION_RE.lastIndex = 0;
+  return content.replace(TAGGED_INJECTION_RE, "").trim();
 }
 
 /**
@@ -155,14 +259,18 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
   let plannerTurns = 0;
   let totalToolCalls = 0;
   let stepsCount = 0;
+  let skippedLines = 0;
   let firstStepAt = null;
   let lastStepAt = null;
+  let prevValidStepMs = null;
+  let activeDurationMs = 0;
   let firstUserContent = "";
   let firstPlannerInputTokens = null;
 
   let currentInputTokens = 0;
   let currentCacheReadTokens = 0;
   let currentOutputTokens = 0;
+  let currentThinkingTokens = 0;
 
   for (const line of lines) {
     let entry;
@@ -170,6 +278,7 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
       entry = JSON.parse(line);
     } catch {
       // Skip partially written trailing line during active writes.
+      skippedLines += 1;
       continue;
     }
 
@@ -177,9 +286,21 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
     if (entry.created_at) {
       if (!firstStepAt) firstStepAt = entry.created_at;
       lastStepAt = entry.created_at;
+      const stepMs = Date.parse(entry.created_at);
+      if (Number.isFinite(stepMs)) {
+        if (prevValidStepMs !== null) {
+          const gap = Math.max(0, stepMs - prevValidStepMs);
+          activeDurationMs += Math.min(MAX_ACTIVE_STEP_GAP_MS, gap);
+        }
+        prevValidStepMs = stepMs;
+      }
     }
 
-    if (typeof entry.content === "string" && entry.content) {
+    if (
+      entry.type !== "PLANNER_RESPONSE" &&
+      typeof entry.content === "string" &&
+      entry.content
+    ) {
       const extracted = extractTaggedInjections(
         entry.content,
         entry.step_index ?? null,
@@ -207,7 +328,7 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
       const thinkingTokens = Number(entry.thinking_tokens) || 0;
 
       if (firstPlannerInputTokens === null) {
-        firstPlannerInputTokens = inputTokens;
+        firstPlannerInputTokens = inputTokens + cacheReadTokens;
       }
 
       totalInputTokens += inputTokens;
@@ -218,39 +339,81 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
       currentInputTokens = inputTokens;
       currentCacheReadTokens = cacheReadTokens;
       currentOutputTokens = outputTokens;
+      currentThinkingTokens = thinkingTokens;
 
       const calls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
       totalToolCalls += calls.length;
+      const stepTools = [];
 
       for (const call of calls) {
         const name =
           typeof call?.name === "string" && call.name ? call.name : "unknown";
+        stepTools.push(name);
         toolCounts.set(name, (toolCounts.get(name) || 0) + 1);
 
-        if (
-          name === "invoke_subagent" &&
-          call.args &&
-          typeof call.args === "object"
-        ) {
-          subagents.push({
-            stepIndex: entry.step_index ?? null,
-            createdAt: entry.created_at ?? null,
-            role: stripQuotes(call.args.Role),
-            typeName: stripQuotes(call.args.TypeName),
-            model: stripQuotes(call.args.Model) || "inherit",
-          });
+        if (call.args && typeof call.args === "object") {
+          if (name === "invoke_subagent") {
+            subagents.push({
+              stepIndex: entry.step_index ?? null,
+              createdAt: entry.created_at ?? null,
+              role: stripQuotes(call.args.Role),
+              typeName: stripQuotes(call.args.TypeName),
+              model: stripQuotes(call.args.Model) || "inherit",
+              sourceTool: "invoke_subagent",
+            });
+          } else if (
+            name === "swarm" &&
+            stripQuotes(call.args.action) === "add"
+          ) {
+            subagents.push({
+              stepIndex: entry.step_index ?? null,
+              createdAt: entry.created_at ?? null,
+              role: stripQuotes(call.args.name) || "worker",
+              typeName: "swarm",
+              model: stripQuotes(call.args.model) || "inherit",
+              sourceTool: "swarm",
+            });
+          } else if (name === "run_workflow") {
+            subagents.push({
+              stepIndex: entry.step_index ?? null,
+              createdAt: entry.created_at ?? null,
+              role:
+                stripQuotes(call.args.Description) ||
+                stripQuotes(call.args.ScriptPath) ||
+                "workflow",
+              typeName: "workflow",
+              model: stripQuotes(call.args.Model) || "inherit",
+              sourceTool: "run_workflow",
+            });
+          }
         }
       }
+
+      const stepModel = entry.model ?? model;
+      const contextTotal = inputTokens + cacheReadTokens;
+      const prev = timeline.length > 0 ? timeline[timeline.length - 1] : null;
+      const contextDelta = prev ? contextTotal - prev.contextTotal : 0;
+      const isCompaction = Boolean(
+        prev && contextDelta < -Math.max(5000, prev.contextTotal * 0.25),
+      );
+      const isModelSwitch = Boolean(
+        prev && stepModel && prev.model && stepModel !== prev.model,
+      );
 
       timeline.push({
         stepIndex: entry.step_index ?? timeline.length,
         createdAt: entry.created_at ?? null,
-        model: entry.model ?? model,
+        model: stepModel,
         inputTokens,
         cacheReadTokens,
         outputTokens,
-        contextTotal: inputTokens + cacheReadTokens,
+        thinkingTokens,
+        contextTotal,
+        contextDelta,
+        isCompaction,
+        isModelSwitch,
         toolCount: calls.length,
+        tools: stepTools,
       });
     }
   }
@@ -263,9 +426,8 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
 
   const currentContextTokens = currentInputTokens + currentCacheReadTokens;
   const contextUsagePercent =
-    contextLimit > 0
-      ? Math.min(100, (currentContextTokens / contextLimit) * 100)
-      : 0;
+    contextLimit > 0 ? (currentContextTokens / contextLimit) * 100 : 0;
+  const isOverLimit = contextLimit > 0 && currentContextTokens > contextLimit;
 
   const totalPromptTokens = totalInputTokens + totalCacheReadTokens;
   const cacheHitRate =
@@ -273,20 +435,38 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
       ? (totalCacheReadTokens / totalPromptTokens) * 100
       : 0;
 
+  const firstMs = firstStepAt ? Date.parse(firstStepAt) : NaN;
+  const lastMs = lastStepAt ? Date.parse(lastStepAt) : NaN;
   const durationMs =
-    firstStepAt && lastStepAt
-      ? Math.max(0, Date.parse(lastStepAt) - Date.parse(firstStepAt))
+    Number.isFinite(firstMs) && Number.isFinite(lastMs)
+      ? Math.max(0, lastMs - firstMs)
       : 0;
+
+  let avgContextDeltaPerStep = 0;
+  if (timeline.length > 1) {
+    let deltaSum = 0;
+    for (let i = 1; i < timeline.length; i++) {
+      deltaSum += timeline[i].contextDelta;
+    }
+    avgContextDeltaPerStep = Math.round(deltaSum / (timeline.length - 1));
+  }
 
   const tools = [...toolCounts.entries()]
     .map(([name, count]) => ({ name, count }))
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 
-  const initialUserTokensEst = estimateTokens(firstUserContent);
+  const userRequestText = extractUserRequestText(firstUserContent);
+  const initialUserTokensEst = estimateTokens(userRequestText);
   const baseSystemTokensEst =
     firstPlannerInputTokens !== null
       ? Math.max(0, firstPlannerInputTokens - initialUserTokensEst)
       : null;
+
+  const systemInjectionsTotal = systemInjections.length;
+  const cappedSystemInjections =
+    systemInjectionsTotal > MAX_INJECTIONS_COUNT
+      ? systemInjections.slice(-MAX_INJECTIONS_COUNT)
+      : systemInjections;
 
   return {
     model,
@@ -295,8 +475,10 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
       currentCacheReadTokens,
       currentContextTokens,
       currentOutputTokens,
+      currentThinkingTokens,
       contextLimit,
       contextUsagePercent: Number(contextUsagePercent.toFixed(2)),
+      isOverLimit,
     },
     totals: {
       inputTokens: totalInputTokens,
@@ -306,21 +488,25 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
       totalTokens: totalPromptTokens + totalOutputTokens,
       cacheHitRate: Number(cacheHitRate.toFixed(1)),
       stepsCount,
+      skippedLines,
       userTurns,
       plannerTurns,
       toolCallsCount: totalToolCalls,
+      avgContextDeltaPerStep,
     },
     timing: {
       firstStepAt,
       lastStepAt,
       durationMs,
+      activeDurationMs,
     },
     systemPromptEstimate: {
       firstStepInputTokens: firstPlannerInputTokens,
       initialUserTokensEst,
       baseSystemTokensEst,
     },
-    systemInjections,
+    systemInjections: cappedSystemInjections,
+    systemInjectionsTotal,
     timeline,
     tools,
     invokedSubagents: subagents,
@@ -364,11 +550,15 @@ async function callConnectService(service, method, payload, csrfHeader) {
     };
   }
 
+  const baseUrl = /^https?:\/\//i.test(address)
+    ? address.replace(/\/+$/, "")
+    : `http://${address}`;
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3000);
 
   try {
-    const res = await fetch(`http://${address}/${service}/${method}`, {
+    const res = await fetch(`${baseUrl}/${service}/${method}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -428,9 +618,6 @@ export async function callLanguageServerService(method, payload) {
     "x-codeium-csrf-token",
   );
 }
-
-const EFFORT_SUFFIX_RE =
-  /\s*\((?:low|medium|high|xhigh|extra\s*high|minimal|max)\)\s*$/i;
 
 /**
  * Strip trailing effort level suffix (e.g. "(High)", "(Medium)") from a model label.
@@ -534,29 +721,41 @@ export function parseUserQuota(data) {
 }
 
 /**
- * Fetch current user quota from LanguageServerService/GetUserStatus.
+ * Fetch current user quota from LanguageServerService/GetUserStatus (30s TTL cache).
+ * @param {{ forceRefresh?: boolean }} [options]
  */
-export async function collectUserQuota() {
-  const res = await callLanguageServerService("GetUserStatus", {});
-  if (!res.ok) {
-    return {
-      available: false,
-      error: res.error || "LanguageServerService unavailable",
-      planName: null,
-      promptCredits: null,
-      flowCredits: null,
-      models: [],
-    };
+export async function collectUserQuota(options = {}) {
+  const now = Date.now();
+  if (
+    !options.forceRefresh &&
+    userQuotaCache &&
+    now - userQuotaCache.ts < TTL_CACHE_MS
+  ) {
+    return userQuotaCache.value;
   }
-  return {
-    available: true,
-    error: null,
-    ...parseUserQuota(res.data),
-  };
+
+  const res = await callLanguageServerService("GetUserStatus", {});
+  const value = res.ok
+    ? {
+        available: true,
+        error: null,
+        ...parseUserQuota(res.data),
+      }
+    : {
+        available: false,
+        error: res.error || "LanguageServerService unavailable",
+        planName: null,
+        promptCredits: null,
+        flowCredits: null,
+        models: [],
+      };
+
+  userQuotaCache = { ts: now, value };
+  return value;
 }
 
 /**
- * List local brain conversation IDs sorted by transcript mtime descending.
+ * List local brain conversation IDs sorted by transcript mtime descending, deduplicated by id.
  * @param {string[]} [appDataDirs]
  * @param {number} [limit]
  * @returns {Array<{ id: string, updatedAt: string, sizeBytes: number }>}
@@ -565,7 +764,7 @@ export function listBrainConversations(
   appDataDirs = findAppDataDirs(),
   limit = 25,
 ) {
-  const items = [];
+  const byId = new Map();
   for (const appData of appDataDirs) {
     const brainDir = join(appData, "brain");
     for (const entry of safeReaddir(brainDir)) {
@@ -579,35 +778,128 @@ export function listBrainConversations(
       );
       try {
         const st = statSync(transcriptPath);
-        items.push({
-          id: entry,
-          updatedAt: st.mtime.toISOString(),
-          sizeBytes: st.size,
-        });
-      } catch {
-        // Conversation directory without transcript.jsonl yet.
+        const updatedAt = st.mtime.toISOString();
+        const existing = byId.get(entry);
+        if (!existing || updatedAt > existing.updatedAt) {
+          byId.set(entry, {
+            id: entry,
+            updatedAt,
+            sizeBytes: st.size,
+          });
+        }
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          // Ignore unreadable conversation dir during listing.
+        }
       }
     }
   }
+  const items = Array.from(byId.values());
   items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return items.slice(0, limit);
 }
 
 /**
+ * Convert a URI or path-like string to a local filesystem path if valid.
+ * @param {unknown} candidate
+ * @returns {string | null}
+ */
+function normalizePathCandidate(candidate) {
+  if (typeof candidate !== "string") return null;
+  const trimmed = candidate.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("file://")) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (trimmed.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+/**
+ * Resolve workspacePath from GetConversation response metadata or explicit override.
+ * Never falls back to process.cwd().
+ * @param {object | null | undefined} convData
+ * @param {string | null} [explicitWorkspacePath]
+ * @returns {string | null}
+ */
+export function resolveWorkspacePath(convData, explicitWorkspacePath = null) {
+  if (
+    typeof explicitWorkspacePath === "string" &&
+    explicitWorkspacePath.trim()
+  ) {
+    return explicitWorkspacePath.trim();
+  }
+  const conv = convData?.conversation || convData;
+  if (!conv || typeof conv !== "object") return null;
+
+  const uriLists = [
+    conv.metadata?.workspaceUris,
+    conv.workspaceUris,
+    conv.state?.workspaceUris,
+    conv.annotations?.workspaceUris,
+  ];
+  for (const list of uriLists) {
+    if (!Array.isArray(list)) continue;
+    for (const uri of list) {
+      const resolved = normalizePathCandidate(uri);
+      if (resolved) return resolved;
+    }
+  }
+
+  const projectIds = [
+    conv.metadata?.projectId,
+    conv.projectId,
+    conv.state?.projectId,
+  ];
+  for (const pid of projectIds) {
+    const resolved = normalizePathCandidate(pid);
+    if (resolved) return resolved;
+  }
+
+  return null;
+}
+
+/**
  * Build a complete metrics snapshot for a conversation.
  * @param {string} conversationId
- * @param {{ contextLimitOverride?: number }} [options]
+ * @param {{ contextLimitOverride?: number, forceRefresh?: boolean, workspacePath?: string }} [options]
  * @returns {Promise<object>}
  */
 export async function collectConversationMetrics(conversationId, options = {}) {
-  const located = locateTranscript(conversationId);
+  const isValidId = Boolean(conversationId && ID_RE.test(conversationId));
+  const located = isValidId ? locateTranscript(conversationId) : null;
   let transcriptMetrics = null;
   let transcriptError = null;
 
   if (located) {
     try {
-      const raw = readFileSync(located.transcriptPath, "utf-8");
-      transcriptMetrics = parseTranscriptMetrics(raw, options);
+      const st = statSync(located.transcriptPath);
+      const cacheKey = `${located.transcriptPath}\0${st.mtimeMs}\0${st.size}\0${options.contextLimitOverride ?? ""}`;
+      const cached = transcriptMetricsCache.get(cacheKey);
+      if (cached) {
+        setBoundedCache(
+          transcriptMetricsCache,
+          cacheKey,
+          cached,
+          TRANSCRIPT_CACHE_MAX,
+        );
+        transcriptMetrics = cached;
+      } else {
+        const raw = readFileSync(located.transcriptPath, "utf-8");
+        transcriptMetrics = parseTranscriptMetrics(raw, options);
+        setBoundedCache(
+          transcriptMetricsCache,
+          cacheKey,
+          transcriptMetrics,
+          TRANSCRIPT_CACHE_MAX,
+        );
+      }
     } catch (err) {
       transcriptError = err instanceof Error ? err.message : String(err);
     }
@@ -618,17 +910,32 @@ export async function collectConversationMetrics(conversationId, options = {}) {
   }
 
   const [convRes, childrenRes, userQuota] = await Promise.all([
-    conversationId
+    isValidId
       ? callConversationService("GetConversation", { conversationId })
-      : Promise.resolve({ ok: false, error: "No conversationId" }),
-    conversationId
+      : Promise.resolve({
+          ok: false,
+          error: conversationId
+            ? "Invalid conversationId"
+            : "No conversationId",
+        }),
+    isValidId
       ? callConversationService("ListConversations", {
           parentConversationId: conversationId,
           pageSize: 20,
         })
-      : Promise.resolve({ ok: false, error: "No conversationId" }),
-    collectUserQuota(),
+      : Promise.resolve({
+          ok: false,
+          error: conversationId
+            ? "Invalid conversationId"
+            : "No conversationId",
+        }),
+    collectUserQuota({ forceRefresh: Boolean(options.forceRefresh) }),
   ]);
+
+  const workspacePath = resolveWorkspacePath(
+    convRes.ok ? convRes.data : null,
+    options.workspacePath ?? null,
+  );
 
   const childConversations =
     childrenRes.ok && Array.isArray(childrenRes.data?.conversations)
@@ -648,7 +955,11 @@ export async function collectConversationMetrics(conversationId, options = {}) {
     transcriptError,
     metrics: transcriptMetrics,
     userQuota,
-    contextSources: collectContextSources(located?.appData || null),
+    contextSources: collectContextSources(
+      located?.appData || null,
+      workspacePath,
+      { forceRefresh: Boolean(options.forceRefresh) },
+    ),
     conversationService: {
       available: convRes.ok,
       error: convRes.ok ? null : convRes.error,
@@ -688,131 +999,249 @@ export function parseSkillFrontmatter(markdown) {
 }
 
 /**
- * Collect local context sources: rules (GEMINI.md, AGENTS.md, .agents/rules),
- * skills frontmatter, and configured MCP server names (without secret env values).
- * @param {string | null} appDataDir
- * @returns {{ rules: object[], skills: object[], mcpServers: object[] }}
+ * Collect local context sources: rules, skills frontmatter, and configured MCP server names.
+ * Cached for 30s per (appDataDir, workspacePath) unless forceRefresh is true.
+ * @param {string | null} [appDataDir]
+ * @param {string | null} [workspacePath]
+ * @param {{ forceRefresh?: boolean }} [options]
+ * @returns {{ workspacePath: string | null, rules: object[], skills: object[], mcpServers: object[], warnings: string[] }}
  */
-export function collectContextSources(appDataDir = null) {
+export function collectContextSources(
+  appDataDir = null,
+  workspacePath = null,
+  options = {},
+) {
+  const normalizedWorkspace =
+    typeof workspacePath === "string" && workspacePath.trim()
+      ? workspacePath.trim()
+      : null;
+  const cacheKey = `${appDataDir || ""}\0${normalizedWorkspace || ""}`;
+  const now = Date.now();
+
+  if (!options.forceRefresh) {
+    const cached = contextSourcesCache.get(cacheKey);
+    if (cached && now - cached.ts < TTL_CACHE_MS) {
+      return cached.value;
+    }
+  }
+
   const home = homedir();
   const geminiRoot = join(home, ".gemini");
   const configRoot = join(geminiRoot, "config");
-  const cwd = process.cwd();
+  const pluginsRoot = join(configRoot, "plugins");
+  const warnings = [];
+
+  const pluginDirs = safeReaddir(pluginsRoot, warnings);
 
   const rules = [];
   const ruleCandidates = [
     [join(geminiRoot, "GEMINI.md"), "~/.gemini/GEMINI.md", "global"],
     [join(geminiRoot, "AGENTS.md"), "~/.gemini/AGENTS.md", "global"],
     [join(configRoot, "GEMINI.md"), "~/.gemini/config/GEMINI.md", "global"],
-    [join(cwd, "GEMINI.md"), "./GEMINI.md", "workspace"],
-    [join(cwd, "AGENTS.md"), "./AGENTS.md", "workspace"],
   ];
 
+  if (normalizedWorkspace) {
+    ruleCandidates.push(
+      [join(normalizedWorkspace, "GEMINI.md"), "./GEMINI.md", "workspace"],
+      [join(normalizedWorkspace, "AGENTS.md"), "./AGENTS.md", "workspace"],
+    );
+  }
+
   for (const [absPath, displayPath, scope] of ruleCandidates) {
-    try {
-      const content = readFileSync(absPath, "utf-8");
+    const content = readOptionalFile(absPath, warnings);
+    if (content !== null) {
       rules.push({
         path: displayPath,
         scope,
         bytes: Buffer.byteLength(content, "utf-8"),
         estimatedTokens: estimateTokens(content),
       });
-    } catch {
-      // Rule file not present.
     }
   }
 
-  for (const [dirPath, prefix, scope] of [
+  const ruleDirCandidates = [
     [join(configRoot, "rules"), "~/.gemini/config/rules", "global"],
-    [join(cwd, ".agents", "rules"), "./.agents/rules", "workspace"],
-  ]) {
-    for (const file of safeReaddir(dirPath)) {
+  ];
+  if (normalizedWorkspace) {
+    ruleDirCandidates.push(
+      [
+        join(normalizedWorkspace, ".agents", "rules"),
+        "./.agents/rules",
+        "workspace",
+      ],
+      [
+        join(normalizedWorkspace, ".agent", "rules"),
+        "./.agent/rules",
+        "workspace",
+      ],
+    );
+  }
+  for (const pluginName of pluginDirs) {
+    ruleDirCandidates.push([
+      join(pluginsRoot, pluginName, "rules"),
+      `~/.gemini/config/plugins/${pluginName}/rules`,
+      "plugin",
+    ]);
+  }
+
+  for (const [dirPath, prefix, scope] of ruleDirCandidates) {
+    for (const file of safeReaddir(dirPath, warnings)) {
       if (!file.endsWith(".md")) continue;
-      try {
-        const content = readFileSync(join(dirPath, file), "utf-8");
+      const content = readOptionalFile(join(dirPath, file), warnings);
+      if (content !== null) {
         rules.push({
           path: `${prefix}/${file}`,
           scope,
           bytes: Buffer.byteLength(content, "utf-8"),
           estimatedTokens: estimateTokens(content),
         });
-      } catch {
-        // Ignore unreadable rule file.
       }
     }
   }
 
   const skills = [];
   const seenSkills = new Set();
-  const skillRoots = [
-    [join(cwd, ".agents", "skills"), "workspace"],
-    [join(configRoot, "skills"), "global"],
-    ...(appDataDir ? [[join(appDataDir, "builtin", "skills"), "builtin"]] : []),
-  ];
+  const skillRoots = [];
+  if (normalizedWorkspace) {
+    skillRoots.push(
+      [join(normalizedWorkspace, ".agents", "skills"), "workspace"],
+      [join(normalizedWorkspace, ".agent", "skills"), "workspace"],
+    );
+  }
+  skillRoots.push([join(configRoot, "skills"), "global"]);
+  for (const pluginName of pluginDirs) {
+    skillRoots.push([join(pluginsRoot, pluginName, "skills"), "plugin"]);
+  }
+  if (appDataDir) {
+    skillRoots.push([join(appDataDir, "builtin", "skills"), "builtin"]);
+  }
 
   for (const [rootDir, scope] of skillRoots) {
-    for (const dirName of safeReaddir(rootDir)) {
+    for (const dirName of safeReaddir(rootDir, warnings)) {
       const skillFile = join(rootDir, dirName, "SKILL.md");
-      try {
-        const md = readFileSync(skillFile, "utf-8");
-        const meta = parseSkillFrontmatter(md);
-        const skillName = meta.name || dirName;
-        const key = `${scope}:${skillName}`;
-        if (seenSkills.has(key)) continue;
-        seenSkills.add(key);
-        skills.push({
-          name: skillName,
-          scope,
-          description: meta.description,
-        });
-      } catch {
-        // Not a skill folder.
-      }
+      const md = readOptionalFile(skillFile, warnings);
+      if (md === null) continue;
+      const meta = parseSkillFrontmatter(md);
+      const skillName = meta.name || dirName;
+      const key = `${scope}:${skillName}`;
+      if (seenSkills.has(key)) continue;
+      seenSkills.add(key);
+      skills.push({
+        name: skillName,
+        scope,
+        description: meta.description,
+      });
     }
   }
 
   const mcpServers = [];
-  for (const [mcpPath, scope] of [
-    [join(configRoot, "mcp_config.json"), "global"],
-    [join(cwd, ".agents", "mcp_config.json"), "workspace"],
-  ]) {
+  const mcpCandidates = [[join(configRoot, "mcp_config.json"), "global"]];
+  if (appDataDir) {
+    mcpCandidates.push([join(appDataDir, "mcp_config.json"), "global"]);
+  }
+  if (normalizedWorkspace) {
+    mcpCandidates.push(
+      [join(normalizedWorkspace, ".agents", "mcp_config.json"), "workspace"],
+      [join(normalizedWorkspace, ".agent", "mcp_config.json"), "workspace"],
+    );
+  }
+  for (const pluginName of pluginDirs) {
+    mcpCandidates.push([
+      join(pluginsRoot, pluginName, "mcp_config.json"),
+      "plugin",
+    ]);
+  }
+
+  for (const [mcpPath, scope] of mcpCandidates) {
+    const raw = readOptionalFile(mcpPath, warnings);
+    if (raw === null) continue;
+    let parsed;
     try {
-      const parsed = JSON.parse(readFileSync(mcpPath, "utf-8"));
-      const servers = parsed?.mcpServers || {};
-      for (const [name, cfg] of Object.entries(servers)) {
-        if (!cfg || typeof cfg !== "object") continue;
-        mcpServers.push({
-          name,
-          scope,
-          transport: cfg.url || cfg.serverUrl ? "http" : "stdio",
-          disabled: Boolean(cfg.disabled),
-        });
-      }
-    } catch {
-      // No MCP config at this path.
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      warnings.push(
+        `Malformed JSON in ${mcpPath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      continue;
+    }
+    const servers = parsed?.mcpServers || {};
+    for (const [name, cfg] of Object.entries(servers)) {
+      if (!cfg || typeof cfg !== "object") continue;
+      mcpServers.push({
+        name,
+        scope,
+        transport: cfg.url || cfg.serverUrl ? "http" : "stdio",
+        disabled: Boolean(cfg.disabled),
+      });
     }
   }
 
-  return { rules, skills, mcpServers };
+  const value = {
+    workspacePath: normalizedWorkspace,
+    rules,
+    skills,
+    mcpServers,
+    warnings,
+  };
+  contextSourcesCache.set(cacheKey, { ts: now, value });
+  return value;
 }
 
 /**
- * Collect lightweight context/token summary for a child/subagent conversation.
+ * Lightweight fast line scanner for child/subagent transcript summary.
+ * Cached by (path, mtimeMs, size).
  * @param {string} conversationId
- * @returns {object | null}
+ * @returns {{ model: string | null, currentContextTokens: number, totalTokens: number, toolCallsCount: number } | null}
  */
-function collectChildSummary(conversationId) {
+export function collectChildSummary(conversationId) {
   const located = locateTranscript(conversationId);
   if (!located) return null;
   try {
+    const st = statSync(located.transcriptPath);
+    const cacheKey = `${located.transcriptPath}\0${st.mtimeMs}\0${st.size}`;
+    const cached = childSummaryCache.get(cacheKey);
+    if (cached) {
+      setBoundedCache(childSummaryCache, cacheKey, cached, CHILD_CACHE_MAX);
+      return cached;
+    }
+
     const raw = readFileSync(located.transcriptPath, "utf-8");
-    const parsed = parseTranscriptMetrics(raw);
-    return {
-      model: parsed.model,
-      currentContextTokens: parsed.context.currentContextTokens,
-      totalTokens: parsed.totals.totalTokens,
-      toolCallsCount: parsed.totals.toolCallsCount,
+    const lines = raw.split(/\r?\n/);
+    let model = null;
+    let currentContextTokens = 0;
+    let totalTokens = 0;
+    let toolCallsCount = 0;
+
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (entry.type !== "PLANNER_RESPONSE") continue;
+      if (typeof entry.model === "string" && entry.model) {
+        model = entry.model;
+      }
+      const inputTokens = Number(entry.input_tokens) || 0;
+      const cacheReadTokens = Number(entry.cache_read_tokens) || 0;
+      const outputTokens = Number(entry.output_tokens) || 0;
+      currentContextTokens = inputTokens + cacheReadTokens;
+      totalTokens += inputTokens + cacheReadTokens + outputTokens;
+      if (Array.isArray(entry.tool_calls)) {
+        toolCallsCount += entry.tool_calls.length;
+      }
+    }
+
+    const summary = {
+      model,
+      currentContextTokens,
+      totalTokens,
+      toolCallsCount,
     };
+    setBoundedCache(childSummaryCache, cacheKey, summary, CHILD_CACHE_MAX);
+    return summary;
   } catch {
     return null;
   }

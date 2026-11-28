@@ -1,26 +1,55 @@
 import assert from "node:assert/strict";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
+  collectChildSummary,
+  collectContextSources,
+  collectConversationMetrics,
+  collectUserQuota,
   extractTaggedInjections,
+  findAppDataDirs,
   inferContextLimit,
+  listBrainConversations,
   parseSkillFrontmatter,
   parseTranscriptMetrics,
   parseUserQuota,
+  resetCachesForTest,
+  resolveWorkspacePath,
 } from "../metrics_collector.mjs";
 
 test("inferContextLimit detects known model families", () => {
   assert.equal(inferContextLimit("gemini-4-hydrogen-medium"), 1_000_000);
+  assert.equal(inferContextLimit("gemini-2.5-pro"), 1_000_000);
+  assert.equal(inferContextLimit("gemini-1.5-flash"), 1_000_000);
   assert.equal(inferContextLimit("claude-3.7-sonnet"), 200_000);
+  assert.equal(inferContextLimit("claude-opus-4"), 200_000);
+  assert.equal(inferContextLimit("gpt-4.1"), 1_047_576);
+  assert.equal(inferContextLimit("gpt-4.1-mini"), 1_047_576);
+  assert.equal(inferContextLimit("o1"), 200_000);
+  assert.equal(inferContextLimit("o3-mini"), 200_000);
+  assert.equal(inferContextLimit("o4-mini"), 200_000);
   assert.equal(inferContextLimit("gpt-4o"), 128_000);
+  // Ensure \b prevents false positives on substrings like "foo1" or "pro3"
+  assert.equal(inferContextLimit("custom-foo1-model"), 1_000_000);
+  assert.equal(inferContextLimit("custom-pro3-model"), 1_000_000);
   assert.equal(inferContextLimit(null), 1_000_000);
 });
 
-test("extractTaggedInjections isolates system and metadata blocks", () => {
+test("extractTaggedInjections isolates system/metadata blocks, strips USER_REQUEST, and truncates at 4000 chars", () => {
+  const longBody = "x".repeat(4500);
   const text = [
-    "<USER_REQUEST>hello</USER_REQUEST>",
+    "<USER_REQUEST><SYSTEM_MESSAGE>Inside user request</SYSTEM_MESSAGE></USER_REQUEST>",
     "<ADDITIONAL_METADATA>Time: now</ADDITIONAL_METADATA>",
     "<SYSTEM_MESSAGE>Reminder: verify</SYSTEM_MESSAGE>",
-    "<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>",
+    `<USER_SETTINGS_CHANGE>${longBody}</USER_SETTINGS_CHANGE>`,
   ].join("\n");
 
   const items = extractTaggedInjections(text, 0, "2026-11-25T01:00:00Z");
@@ -30,6 +59,11 @@ test("extractTaggedInjections isolates system and metadata blocks", () => {
     ["ADDITIONAL_METADATA", "SYSTEM_MESSAGE", "USER_SETTINGS_CHANGE"],
   );
   assert.equal(items[1].content, "Reminder: verify");
+  assert.equal(items[1].truncated, false);
+  assert.equal(items[1].originalLength, "Reminder: verify".length);
+  assert.equal(items[2].truncated, true);
+  assert.equal(items[2].originalLength, 4500);
+  assert.equal(items[2].content.length, 4000);
 });
 
 test("parseSkillFrontmatter extracts name and description", () => {
@@ -45,7 +79,7 @@ description: >-
   });
 });
 
-test("parseTranscriptMetrics computes context, cache hit rate, tools, and subagents", () => {
+test("parseTranscriptMetrics computes context, timeline deltas, compaction, model switch, subagents, and timing", () => {
   const sample = [
     JSON.stringify({
       step_index: 0,
@@ -60,8 +94,11 @@ test("parseTranscriptMetrics computes context, cache hit rate, tools, and subage
       created_at: "2026-11-25T01:00:05Z",
       model: "gemini-4-hydrogen-medium",
       input_tokens: 10000,
-      cache_read_tokens: 0,
+      cache_read_tokens: 2000,
       output_tokens: 500,
+      thinking_tokens: 120,
+      content:
+        "<SYSTEM_MESSAGE>Should be ignored in PLANNER_RESPONSE</SYSTEM_MESSAGE>",
       tool_calls: [
         { name: "read_file", args: { Path: '"a.txt"' } },
         { name: "read_file", args: { Path: '"b.txt"' } },
@@ -70,11 +107,13 @@ test("parseTranscriptMetrics computes context, cache hit rate, tools, and subage
     JSON.stringify({
       step_index: 2,
       type: "PLANNER_RESPONSE",
-      created_at: "2026-11-25T01:00:25Z",
-      model: "gemini-4-hydrogen-medium",
+      // 10-minute gap should be capped at 300_000 ms for activeDurationMs
+      created_at: "2026-11-25T01:10:05Z",
+      model: "claude-3.7-sonnet",
       input_tokens: 5000,
       cache_read_tokens: 15000,
       output_tokens: 700,
+      thinking_tokens: 80,
       tool_calls: [
         {
           name: "invoke_subagent",
@@ -84,42 +123,139 @@ test("parseTranscriptMetrics computes context, cache hit rate, tools, and subage
             Model: '"flash"',
           },
         },
+        {
+          name: "swarm",
+          args: {
+            action: "add",
+            name: "backend",
+            model: "gemini-4",
+          },
+        },
+        {
+          name: "swarm",
+          args: { action: "status" },
+        },
+        {
+          name: "run_workflow",
+          args: {
+            Description: "Analyze files",
+          },
+        },
       ],
+    }),
+    JSON.stringify({
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-11-25T01:10:15Z",
+      model: "claude-3.7-sonnet",
+      // Compaction drop: 20000 -> 4000 (-16000 < -max(5000, 5000))
+      input_tokens: 1000,
+      cache_read_tokens: 3000,
+      output_tokens: 100,
+      thinking_tokens: 50,
+      tool_calls: [],
     }),
     '{"partial_corrupted_line":',
   ].join("\n");
 
-  const res = parseTranscriptMetrics(sample);
+  const res = parseTranscriptMetrics(sample, { contextLimitOverride: 3000 });
 
-  assert.equal(res.model, "gemini-4-hydrogen-medium");
-  assert.equal(res.context.currentInputTokens, 5000);
-  assert.equal(res.context.currentCacheReadTokens, 15000);
-  assert.equal(res.context.currentContextTokens, 20000);
-  assert.equal(res.context.currentOutputTokens, 700);
-  assert.equal(res.context.contextLimit, 1_000_000);
-  assert.equal(res.context.contextUsagePercent, 2);
+  assert.equal(res.model, "claude-3.7-sonnet");
+  assert.equal(res.context.currentInputTokens, 1000);
+  assert.equal(res.context.currentCacheReadTokens, 3000);
+  assert.equal(res.context.currentContextTokens, 4000);
+  assert.equal(res.context.currentOutputTokens, 100);
+  assert.equal(res.context.currentThinkingTokens, 50);
+  assert.equal(res.context.contextLimit, 3000);
+  assert.equal(res.context.isOverLimit, true);
+  // Not clamped at 100
+  assert.equal(res.context.contextUsagePercent, 133.33);
 
-  assert.equal(res.totals.inputTokens, 15000);
-  assert.equal(res.totals.cacheReadTokens, 15000);
-  assert.equal(res.totals.outputTokens, 1200);
-  assert.equal(res.totals.cacheHitRate, 50);
+  assert.equal(res.totals.inputTokens, 16000);
+  assert.equal(res.totals.cacheReadTokens, 20000);
+  assert.equal(res.totals.outputTokens, 1300);
+  assert.equal(res.totals.thinkingTokens, 250);
+  assert.equal(res.totals.skippedLines, 1);
   assert.equal(res.totals.userTurns, 1);
-  assert.equal(res.totals.plannerTurns, 2);
-  assert.equal(res.totals.toolCallsCount, 3);
-  assert.equal(res.timing.durationMs, 25000);
+  assert.equal(res.totals.plannerTurns, 3);
+  assert.equal(res.totals.toolCallsCount, 6);
+  // Deltas: step 1->2 = +8000, step 2->3 = -16000 => avg = -4000
+  assert.equal(res.totals.avgContextDeltaPerStep, -4000);
 
-  assert.equal(res.systemPromptEstimate.firstStepInputTokens, 10000);
+  // Total duration = 10m 15s = 615_000ms; active = 5_000 + 300_000 + 10_000 = 315_000ms
+  assert.equal(res.timing.durationMs, 615_000);
+  assert.equal(res.timing.activeDurationMs, 315_000);
+
+  // firstStepInputTokens = 10000 + 2000 = 12000; initialUserTokensEst = ceil("hi".length / 4) = 1
+  assert.equal(res.systemPromptEstimate.firstStepInputTokens, 12000);
+  assert.equal(res.systemPromptEstimate.initialUserTokensEst, 1);
+  assert.equal(res.systemPromptEstimate.baseSystemTokensEst, 11999);
+
+  // PLANNER_RESPONSE system message is excluded
+  assert.equal(res.systemInjectionsTotal, 1);
   assert.equal(res.systemInjections.length, 1);
   assert.equal(res.systemInjections[0].tag, "SYSTEM_MESSAGE");
 
-  assert.deepEqual(res.tools, [
-    { name: "read_file", count: 2 },
-    { name: "invoke_subagent", count: 1 },
-  ]);
-  assert.equal(res.invokedSubagents.length, 1);
-  assert.equal(res.invokedSubagents[0].role, "Code Researcher");
-  assert.equal(res.invokedSubagents[0].typeName, "research");
-  assert.equal(res.invokedSubagents[0].model, "flash");
+  assert.equal(res.timeline.length, 3);
+  assert.equal(res.timeline[0].contextDelta, 0);
+  assert.equal(res.timeline[0].isCompaction, false);
+  assert.equal(res.timeline[0].isModelSwitch, false);
+  assert.deepEqual(res.timeline[0].tools, ["read_file", "read_file"]);
+
+  assert.equal(res.timeline[1].contextDelta, 8000);
+  assert.equal(res.timeline[1].isCompaction, false);
+  assert.equal(res.timeline[1].isModelSwitch, true);
+
+  assert.equal(res.timeline[2].contextDelta, -16000);
+  assert.equal(res.timeline[2].isCompaction, true);
+  assert.equal(res.timeline[2].isModelSwitch, false);
+
+  assert.equal(res.invokedSubagents.length, 3);
+  assert.deepEqual(res.invokedSubagents[0], {
+    stepIndex: 2,
+    createdAt: "2026-11-25T01:10:05Z",
+    role: "Code Researcher",
+    typeName: "research",
+    model: "flash",
+    sourceTool: "invoke_subagent",
+  });
+  assert.deepEqual(res.invokedSubagents[1], {
+    stepIndex: 2,
+    createdAt: "2026-11-25T01:10:05Z",
+    role: "backend",
+    typeName: "swarm",
+    model: "gemini-4",
+    sourceTool: "swarm",
+  });
+  assert.deepEqual(res.invokedSubagents[2], {
+    stepIndex: 2,
+    createdAt: "2026-11-25T01:10:05Z",
+    role: "Analyze files",
+    typeName: "workflow",
+    model: "inherit",
+    sourceTool: "run_workflow",
+  });
+});
+
+test("parseTranscriptMetrics guards NaN dates and caps systemInjections to last 100", () => {
+  const lines = [];
+  for (let i = 0; i < 120; i++) {
+    lines.push(
+      JSON.stringify({
+        step_index: i,
+        type: "USER_INPUT",
+        created_at: "not-a-valid-date",
+        content: `<SYSTEM_MESSAGE>msg-${i}</SYSTEM_MESSAGE>`,
+      }),
+    );
+  }
+  const res = parseTranscriptMetrics(lines.join("\n"));
+  assert.equal(res.timing.durationMs, 0);
+  assert.equal(res.timing.activeDurationMs, 0);
+  assert.equal(res.systemInjectionsTotal, 120);
+  assert.equal(res.systemInjections.length, 100);
+  assert.equal(res.systemInjections[0].content, "msg-20");
+  assert.equal(res.systemInjections[99].content, "msg-119");
 });
 
 test("parseUserQuota extracts plan, credits, and groups model effort variants", () => {
@@ -186,4 +322,237 @@ test("parseUserQuota extracts plan, credits, and groups model effort variants", 
   assert.equal(res.models[1].label, "Clamped Over");
   assert.equal(res.models[1].remainingFraction, 1);
   assert.equal(res.models[1].remainingPercent, 100);
+});
+
+test("resolveWorkspacePath extracts file:// URI, path-like projectId, or returns null", () => {
+  assert.equal(
+    resolveWorkspacePath({
+      conversation: {
+        metadata: { workspaceUris: ["file:///tmp/my-project"] },
+      },
+    }),
+    "/tmp/my-project",
+  );
+  assert.equal(
+    resolveWorkspacePath({
+      metadata: { projectId: "/Users/dev/repo" },
+    }),
+    "/Users/dev/repo",
+  );
+  assert.equal(
+    resolveWorkspacePath({
+      metadata: { projectId: "non-path-project-id" },
+    }),
+    null,
+  );
+  assert.equal(resolveWorkspacePath(null), null);
+});
+
+test("collectContextSources scans .agent/, .agents/, appData mcp_config.json, records malformed JSON warnings, and caches with 30s TTL", () => {
+  resetCachesForTest();
+  const root = mkdtempSync(join(tmpdir(), "gp-ctx-"));
+  try {
+    const appData = join(root, "appdata");
+    const ws = join(root, "workspace");
+    mkdirSync(join(appData, "builtin", "skills", "built-skill"), {
+      recursive: true,
+    });
+    mkdirSync(join(ws, ".agent", "rules"), { recursive: true });
+    mkdirSync(join(ws, ".agents", "skills", "ws-skill"), { recursive: true });
+
+    writeFileSync(join(ws, "AGENTS.md"), "# Workspace Agents", "utf-8");
+    writeFileSync(
+      join(ws, ".agent", "rules", "style.md"),
+      "# Style rule",
+      "utf-8",
+    );
+    writeFileSync(
+      join(ws, ".agents", "skills", "ws-skill", "SKILL.md"),
+      "---\nname: ws-skill\ndescription: WS\n---\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(appData, "builtin", "skills", "built-skill", "SKILL.md"),
+      "---\nname: built-skill\ndescription: Builtin\n---\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(appData, "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: { localMcp: { command: "node", disabled: false } },
+      }),
+      "utf-8",
+    );
+    writeFileSync(
+      join(ws, ".agent", "mcp_config.json"),
+      "{ malformed json",
+      "utf-8",
+    );
+
+    const first = collectContextSources(appData, ws);
+    assert.equal(first.workspacePath, ws);
+    assert.ok(first.rules.some((r) => r.path === "./AGENTS.md"));
+    assert.ok(first.rules.some((r) => r.path === "./.agent/rules/style.md"));
+    assert.ok(
+      first.skills.some(
+        (s) => s.name === "ws-skill" && s.scope === "workspace",
+      ),
+    );
+    assert.ok(
+      first.skills.some(
+        (s) => s.name === "built-skill" && s.scope === "builtin",
+      ),
+    );
+    assert.ok(first.mcpServers.some((m) => m.name === "localMcp"));
+    assert.ok(
+      first.warnings.some((w) => w.includes("Malformed JSON")),
+      "Expected malformed JSON warning",
+    );
+
+    // Mutate file and verify TTL cache returns stale result until forceRefresh
+    writeFileSync(
+      join(ws, ".agent", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { recoveredMcp: { url: "http://x" } } }),
+      "utf-8",
+    );
+    const cached = collectContextSources(appData, ws);
+    assert.equal(cached, first);
+
+    const refreshed = collectContextSources(appData, ws, {
+      forceRefresh: true,
+    });
+    assert.ok(refreshed.mcpServers.some((m) => m.name === "recoveredMcp"));
+  } finally {
+    resetCachesForTest();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("listBrainConversations deduplicates ids across appDataDirs keeping latest mtime", () => {
+  const root = mkdtempSync(join(tmpdir(), "gp-brain-"));
+  try {
+    const dirA = join(root, "a");
+    const dirB = join(root, "b");
+    const convId = "12345678-1234-1234-1234-1234567890ab";
+    const tA = join(dirA, "brain", convId, ".system_generated", "logs");
+    const tB = join(dirB, "brain", convId, ".system_generated", "logs");
+    mkdirSync(tA, { recursive: true });
+    mkdirSync(tB, { recursive: true });
+    const fileA = join(tA, "transcript.jsonl");
+    const fileB = join(tB, "transcript.jsonl");
+    writeFileSync(fileA, "{}\n", "utf-8");
+    writeFileSync(fileB, "{}\n{}\n", "utf-8");
+    utimesSync(fileA, new Date(1000), new Date(1000));
+    utimesSync(fileB, new Date(5000), new Date(5000));
+
+    const items = listBrainConversations([dirA, dirB]);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].id, convId);
+    assert.equal(items[0].sizeBytes, Buffer.byteLength("{}\n{}\n", "utf-8"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectChildSummary scans child transcript and caches by mtimeMs/size", () => {
+  resetCachesForTest();
+  const root = mkdtempSync(join(tmpdir(), "gp-child-"));
+  const prevEnv = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  try {
+    const appData = join(root, "app");
+    const sidecarData = join(appData, "sidecar_data", "metrics");
+    const convId = "abcdef12-3456-7890-abcd-ef1234567890";
+    const logsDir = join(appData, "brain", convId, ".system_generated", "logs");
+    mkdirSync(sidecarData, { recursive: true });
+    mkdirSync(logsDir, { recursive: true });
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = sidecarData;
+
+    const transcriptPath = join(logsDir, "transcript.jsonl");
+    writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          model: "gemini-4",
+          input_tokens: 100,
+          cache_read_tokens: 200,
+          output_tokens: 50,
+          tool_calls: [{ name: "a" }, { name: "b" }],
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          model: "gemini-4",
+          input_tokens: 50,
+          cache_read_tokens: 300,
+          output_tokens: 25,
+          tool_calls: [{ name: "c" }],
+        }),
+      ].join("\n"),
+      "utf-8",
+    );
+
+    assert.deepEqual(findAppDataDirs(), [appData]);
+    const summary1 = collectChildSummary(convId);
+    assert.deepEqual(summary1, {
+      model: "gemini-4",
+      currentContextTokens: 350,
+      totalTokens: 725,
+      toolCallsCount: 3,
+    });
+    const summary2 = collectChildSummary(convId);
+    assert.equal(summary2, summary1);
+  } finally {
+    if (prevEnv === undefined)
+      delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevEnv;
+    resetCachesForTest();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("collectConversationMetrics validates ID before RPCs, handles http:// LS address, and caches userQuota", async () => {
+  resetCachesForTest();
+  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const origFetch = globalThis.fetch;
+
+  const fetchUrls = [];
+  globalThis.fetch = async (url) => {
+    fetchUrls.push(String(url));
+    return new Response(
+      JSON.stringify({
+        userStatus: { planStatus: {}, cascadeModelConfigData: {} },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  try {
+    process.env.ANTIGRAVITY_LS_ADDRESS = "http://127.0.0.1:9999/";
+    process.env.ANTIGRAVITY_CSRF_TOKEN = "test-token";
+
+    const res = await collectConversationMetrics("invalid!id");
+    assert.equal(res.transcriptAvailable, false);
+    assert.equal(res.conversationService.available, false);
+    assert.equal(res.conversationService.error, "Invalid conversationId");
+    // Only GetUserStatus should be called; GetConversation and ListConversations must NOT be called
+    assert.deepEqual(fetchUrls, [
+      "http://127.0.0.1:9999/exa.language_server_pb.LanguageServerService/GetUserStatus",
+    ]);
+
+    // Second call uses 30s TTL cache for userQuota
+    await collectUserQuota();
+    assert.equal(fetchUrls.length, 1);
+
+    // forceRefresh bypasses cache
+    await collectUserQuota({ forceRefresh: true });
+    assert.equal(fetchUrls.length, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+    if (prevToken === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevToken;
+    resetCachesForTest();
+  }
 });

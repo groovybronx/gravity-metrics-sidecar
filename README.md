@@ -14,6 +14,7 @@ An Antigravity `AUX_PANE` sidecar (`has_web_ui: true`) that collects and display
 - `./sidecar.json` — Antigravity sidecar manifest (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`).
 - `./main.mjs` — `SidecarApp` (`sidecar_sdk`) backend with standalone HTTP fallback (`--standalone`).
 - `./metrics_collector.mjs` — Transcript parser, `brain/` scanner, `ConversationService` client, and `LanguageServerService` (`GetUserStatus`) quota collector.
+- `./test/metrics_collector.test.mjs`, `./test/main.test.mjs` — Unit and standalone HTTP integration tests.
 - `./index.html`, `./styles.css`, `./app.js` — Theme-aware web UI for the Antigravity side pane.
 
 ## Installation as an Antigravity Sidecar
