@@ -22,6 +22,7 @@ Long AI coding sessions fail silently when the context window bloats, prompt cac
 
 - [Four Focused Views](#four-focused-views)
 - [Designed Differently](#designed-differently)
+- [Telemetry Workflow](#telemetry-workflow)
 - [Prerequisites](#prerequisites)
 - [Installation](#installation)
 - [Usage](#usage)
@@ -90,6 +91,15 @@ Long AI coding sessions fail silently when the context window bloats, prompt cac
 - **Zero External Runtime Dependencies**: Built purely on Node.js built-in modules (`node:fs`, `node:http`, `node:path`, `node:url`) in standalone mode and `sidecar_sdk` inside Antigravity, with automatic fallback to the standalone HTTP server when `sidecar_sdk` is absent.
 - **Read-Only & Local-First**: Reads local transcripts, `brain/` directories, and local Antigravity services without mutating conversation state.
 - **Fast, Adaptive & Hardened**: Features adaptive polling, in-place DOM updates, theme-aware styling, static asset caching (`mtimeMs` + size), `conversationId` validation, and strict `/api/*` headers (`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`).
+
+## Telemetry Workflow
+
+Telemetry flows strictly locally from your workspace and Antigravity runtime to the browser UI without mutating conversation state:
+
+1. **Data Sources** — Reads local `brain/` artifacts and session transcripts in read-only mode, while querying `LanguageServerService` (quotas) and `ConversationService` (active conversations and metadata).
+2. **Metrics Collector (`metrics_collector.mjs`)** — Aggregates per-step token deltas, prompt cache hit/miss events, context spikes, tool attribution, and child subagent runs with `mtimeMs`/TTL caching.
+3. **Local Server (`main.mjs`)** — Exposes `/api/metrics` and `/api/conversations` through Antigravity's `AUX_PANE` sidecar runtime or the standalone HTTP server (`:43210`).
+4. **4-Tab Web UI** — Polls the local JSON API adaptively and updates the **Overview**, **Steps**, **Subagents**, and **System** views in place.
 
 <p align="center">
   <picture>
