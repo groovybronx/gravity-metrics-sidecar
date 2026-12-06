@@ -8,7 +8,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-ESM-339933.svg?style=for-the-badge&logo=nodedotjs&logoColor=white)](package.json)
-[![Antigravity Sidecar](https://img.shields.io/badge/Antigravity-AUX__PANE%20Sidecar-6366f1.svg?style=for-the-badge)](sidecar.json)
+[![Antigravity Plugin](https://img.shields.io/badge/Antigravity-Plugin%20%2B%20AUX__PANE-6366f1.svg?style=for-the-badge)](plugin.json)
 
 </div>
 
@@ -117,52 +117,44 @@ Telemetry flows strictly locally from your workspace and Antigravity runtime to 
 
 ## Installation
 
-### 1. Install the sidecar from GitHub
+### 1. Install as an Antigravity Plugin
 
-**Option A — Direct install (recommended):**
+**Option A — Direct install from GitHub (recommended):**
 
-Clone the repository directly into Antigravity's global sidecars directory (`~/.gemini/config/sidecars/context_metrics`):
+Clone the repository directly into Antigravity's global plugins directory (`~/.gemini/config/plugins/context-metrics`):
 
 ```bash
-mkdir -p ~/.gemini/config/sidecars
-git clone https://github.com/groovybronx/gravity-metrics-sidecar.git ~/.gemini/config/sidecars/context_metrics
+mkdir -p ~/.gemini/config/plugins
+git clone https://github.com/groovybronx/gravity-metrics-sidecar.git ~/.gemini/config/plugins/context-metrics
 ```
 
-**Option B — Local development (clone + symlink):**
+**Option B — Install via Antigravity CLI:**
 
-If you plan to modify the code or run tests from your own workspace, clone anywhere and symlink into `~/.gemini/config/sidecars/context_metrics`:
+```bash
+agy plugin install https://github.com/groovybronx/gravity-metrics-sidecar
+```
+
+**Option C — Local development (clone + symlink):**
+
+If you plan to modify the code or run tests from your own workspace, clone anywhere and symlink into `~/.gemini/config/plugins/context-metrics`:
 
 ```bash
 git clone https://github.com/groovybronx/gravity-metrics-sidecar.git
 cd gravity-metrics-sidecar
-mkdir -p ~/.gemini/config/sidecars
-ln -sfn "$(pwd)" ~/.gemini/config/sidecars/context_metrics
+mkdir -p ~/.gemini/config/plugins
+ln -sfn "$(pwd)" ~/.gemini/config/plugins/context-metrics
 ```
 
-### 2. Enable the sidecar in Antigravity
+### 2. Reload Antigravity
 
-Add (or merge) the `context_metrics` entry in `~/.gemini/config/config.json`:
-
-```json
-{
-  "sidecars": {
-    "context_metrics": {
-      "enabled": true
-    }
-  }
-}
-```
-
-### 3. Reload Antigravity
-
-Restart Antigravity (or reload sidecars) to start **Context & Metrics** and open the **Metrics** tab in `AUX_PANE`.
+Discovered plugins are **enabled by default** (no manual `config.json` edit required). Restart Antigravity—or manage the plugin from the **Customizations** page—to start **Context & Metrics** and open the **Metrics** tab in `AUX_PANE`.
 
 ### Updating
 
 Pull the latest changes at any time:
 
 ```bash
-git -C ~/.gemini/config/sidecars/context_metrics pull
+git -C ~/.gemini/config/plugins/context-metrics pull
 ```
 
 ## Usage
@@ -170,7 +162,8 @@ git -C ~/.gemini/config/sidecars/context_metrics pull
 Run the standalone HTTP server for local preview (listens on `http://127.0.0.1:43210` by default):
 
 ```bash
-node main.mjs --standalone
+npm start
+# or: node sidecars/context_metrics/main.mjs --standalone
 ```
 
 Available HTTP endpoints in standalone and sidecar modes:
@@ -210,13 +203,16 @@ gravity-metrics-sidecar/
 │   ├── steps-spikes.png              # Spikes & cache miss filter screenshot
 │   ├── steps-tool-attribution.png    # Expanded step tool attribution screenshot
 │   └── tab-system.png                # System tab screenshot
-├── sidecar.json              # Antigravity sidecar manifest (AUX_PANE)
-├── main.mjs                  # SidecarApp backend and standalone HTTP server
-├── metrics_collector.mjs     # Transcript parser, brain/ scanner, and service clients
-├── index.html                # Sidecar web UI markup
-├── styles.css                # Theme-aware sidecar styles
-├── app.js                    # Client-side dashboard, charts, and polling logic
-├── package.json              # ESM manifest and test script
+├── plugin.json               # Antigravity plugin manifest
+├── sidecars/
+│   └── context_metrics/
+│       ├── sidecar.json              # Antigravity sidecar manifest (AUX_PANE)
+│       ├── main.mjs                  # SidecarApp backend and standalone HTTP server
+│       ├── metrics_collector.mjs     # Transcript parser, brain/ scanner, and service clients
+│       ├── index.html                # Sidecar web UI markup
+│       ├── styles.css                # Theme-aware sidecar styles
+│       └── app.js                    # Client-side dashboard, charts, and polling logic
+├── package.json              # ESM manifest and npm scripts
 ├── LICENSE                   # MIT license
 ├── README.md                 # Project documentation
 └── test/                     # Unit and HTTP integration tests

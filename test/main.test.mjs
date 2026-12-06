@@ -6,8 +6,8 @@ import {
   createStandaloneServer,
   handleMetrics,
   parseContextLimit,
-} from "../main.mjs";
-import { resetCachesForTest } from "../metrics_collector.mjs";
+} from "../sidecars/context_metrics/main.mjs";
+import { resetCachesForTest } from "../sidecars/context_metrics/metrics_collector.mjs";
 
 function invokeServer(server, method, url) {
   return new Promise((resolve) => {

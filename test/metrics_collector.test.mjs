@@ -23,7 +23,7 @@ import {
   parseUserQuota,
   resetCachesForTest,
   resolveWorkspacePath,
-} from "../metrics_collector.mjs";
+} from "../sidecars/context_metrics/metrics_collector.mjs";
 
 test("inferContextLimit detects known model families", () => {
   assert.equal(inferContextLimit("gemini-4-hydrogen-medium"), 1_000_000);

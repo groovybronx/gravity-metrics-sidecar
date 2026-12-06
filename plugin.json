@@ -1,0 +1,9 @@
+{
+  "name": "context-metrics",
+  "author": "groovybronx",
+  "homepage": "https://github.com/groovybronx/gravity-metrics-sidecar",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/groovybronx/gravity-metrics-sidecar.git"
+  }
+}
