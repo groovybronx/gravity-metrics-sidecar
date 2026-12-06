@@ -101,29 +101,59 @@ Long AI coding sessions fail silently when the context window bloats, prompt cac
 
 ## Prerequisites
 
+- **Git** (to clone the repository)
 - **Node.js** with native ES modules (`"type": "module"`) and `node:test` runner support (no `npm install` required)
 - **Antigravity** (required for `AUX_PANE` sidecar mode; optional for `--standalone` local preview)
 
 ## Installation
 
-1. Symlink this directory into `~/.gemini/config/sidecars/context_metrics`:
+### 1. Install the sidecar from GitHub
 
-   ```bash
-   mkdir -p ~/.gemini/config/sidecars
-   ln -sfn "$(pwd)" ~/.gemini/config/sidecars/context_metrics
-   ```
+**Option A — Direct install (recommended):**
 
-2. Enable the sidecar in `~/.gemini/config/config.json`:
+Clone the repository directly into Antigravity's global sidecars directory (`~/.gemini/config/sidecars/context_metrics`):
 
-   ```json
-   {
-     "sidecars": {
-       "context_metrics": {
-         "enabled": true
-       }
-     }
-   }
-   ```
+```bash
+mkdir -p ~/.gemini/config/sidecars
+git clone https://github.com/groovybronx/gravity-metrics-sidecar.git ~/.gemini/config/sidecars/context_metrics
+```
+
+**Option B — Local development (clone + symlink):**
+
+If you plan to modify the code or run tests from your own workspace, clone anywhere and symlink into `~/.gemini/config/sidecars/context_metrics`:
+
+```bash
+git clone https://github.com/groovybronx/gravity-metrics-sidecar.git
+cd gravity-metrics-sidecar
+mkdir -p ~/.gemini/config/sidecars
+ln -sfn "$(pwd)" ~/.gemini/config/sidecars/context_metrics
+```
+
+### 2. Enable the sidecar in Antigravity
+
+Add (or merge) the `context_metrics` entry in `~/.gemini/config/config.json`:
+
+```json
+{
+  "sidecars": {
+    "context_metrics": {
+      "enabled": true
+    }
+  }
+}
+```
+
+### 3. Reload Antigravity
+
+Restart Antigravity (or reload sidecars) to start **Context & Metrics** and open the **Metrics** tab in `AUX_PANE`.
+
+### Updating
+
+Pull the latest changes at any time:
+
+```bash
+git -C ~/.gemini/config/sidecars/context_metrics pull
+```
 
 ## Usage
 
@@ -160,7 +190,7 @@ npm test
 ## Project Structure
 
 ```text
-gravity_pie_v2/
+gravity-metrics-sidecar/
 ├── assets/
 │   ├── icon.png                      # Plugin identification icon
 │   ├── architecture-dark.svg         # Archify architecture diagram (dark)
