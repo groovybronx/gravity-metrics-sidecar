@@ -40,11 +40,36 @@ Long AI coding sessions fail silently when the context window bloats, prompt cac
 - **Usage Quota Gauges**: View live `LanguageServerService` (`GetUserStatus`) semi-circular gauges grouped cleanly by model family (no effort-level clutter, with your active model highlighted), alongside Prompt & Flow credits and reset countdowns.
 - **Conversation Switching & Overrides**: Switch between discovered conversations, inspect `ConversationService` metadata (`GetConversation`, `ListConversations`), copy raw metrics JSON, or override the context limit (`Auto`, `128k`, `200k`, `1M`, `2M`).
 
+<p align="center">
+  <img src="assets/tab-overview.png" alt="Overview tab showing context window gauge, session KPIs, usage quota gauges, and session metadata" width="440" />
+</p>
+
 ### 2. Steps — Pinpoint Context Growth & Optimize
 
 - **Per-Step Context Growth Chart**: Interactive SVG stacked bar chart (`Cache read` vs `Uncached input`) with `Compaction` and `Model switch` markers and hover tooltips.
 - **Growth Drivers & Recommendations**: Automatic root-cause analysis detects high initial context floors, full `SKILL.md` reads, unbounded `read_file` calls, large step spikes (with snowball token estimates), and prompt cache invalidations—paired with concrete optimization levers.
 - **Filterable Step Breakdown**: Filter steps by `All`, `Spikes`, `Cache drops`, or `Unbounded reads`, expand steps to inspect token deltas, and trace the exact incoming tool results (`read_file` line ranges vs full-file reads) that caused each jump.
+
+<p align="center">
+  <img src="assets/tab-steps.png" alt="Steps tab showing context growth chart, growth drivers, and optimization recommendations" width="440" />
+</p>
+
+<details>
+<summary><strong>See how Steps isolates spikes, cache drops, and tool attribution</strong></summary>
+
+<p align="center">
+  <img src="assets/steps-spikes.png" alt="Steps filtered by Spikes highlighting CACHE MISS and model SWITCH badges" width="620" />
+  <br />
+  <em>Filter by <strong>Spikes</strong> or <strong>Cache drops</strong> to spot exact steps where prompt caching broke (<code>CACHE MISS</code>) or a model <code>SWITCH</code> occurred.</em>
+</p>
+
+<p align="center">
+  <img src="assets/steps-tool-attribution.png" alt="Expanded step breakdown showing per-step token deltas and incoming tool results" width="620" />
+  <br />
+  <em>Expand any step to inspect <code>Cache</code>, <code>Uncached</code>, <code>Out</code>, and <code>Tool out</code> tokens alongside the exact <code>read_file</code> ranges or commands that triggered the growth.</em>
+</p>
+
+</details>
 
 ### 3. Subagents — Trace Delegated Work
 
@@ -56,11 +81,23 @@ Long AI coding sessions fail silently when the context window bloats, prompt cac
 - **Initial Context Footprint**: Estimate your Step 1 baseline across base system & tool schemas, initial user prompt, and Step 1 input tokens.
 - **System & Metadata Injections**: Filter and inspect collapsible injections (`SYSTEM_MESSAGE`, `ADDITIONAL_METADATA`, `USER_SETTINGS_CHANGE`, and more) with token estimates, persistent expand/collapse state across refreshes, and configuration/JSON warning banners.
 
+<p align="center">
+  <img src="assets/tab-system.png" alt="System tab showing initial context footprint and color-coded metadata injections" width="440" />
+</p>
+
 ## Designed Differently
 
 - **Zero External Runtime Dependencies**: Built purely on Node.js built-in modules (`node:fs`, `node:http`, `node:path`, `node:url`) in standalone mode and `sidecar_sdk` inside Antigravity, with automatic fallback to the standalone HTTP server when `sidecar_sdk` is absent.
 - **Read-Only & Local-First**: Reads local transcripts, `brain/` directories, and local Antigravity services without mutating conversation state.
 - **Fast, Adaptive & Hardened**: Features adaptive polling, in-place DOM updates, theme-aware styling, static asset caching (`mtimeMs` + size), `conversationId` validation, and strict `/api/*` headers (`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
+    <img alt="Context & Metrics local telemetry architecture" src="assets/architecture-dark.svg" />
+  </picture>
+</p>
 
 ## Prerequisites
 
@@ -125,7 +162,14 @@ npm test
 ```text
 gravity_pie_v2/
 ├── assets/
-│   └── icon.png              # Plugin identification icon
+│   ├── icon.png                      # Plugin identification icon
+│   ├── architecture-dark.svg         # Archify architecture diagram (dark)
+│   ├── architecture-light.svg        # Archify architecture diagram (light)
+│   ├── tab-overview.png              # Overview tab screenshot
+│   ├── tab-steps.png                 # Steps tab screenshot
+│   ├── steps-spikes.png              # Spikes & cache miss filter screenshot
+│   ├── steps-tool-attribution.png    # Expanded step tool attribution screenshot
+│   └── tab-system.png                # System tab screenshot
 ├── sidecar.json              # Antigravity sidecar manifest (AUX_PANE)
 ├── main.mjs                  # SidecarApp backend and standalone HTTP server
 ├── metrics_collector.mjs     # Transcript parser, brain/ scanner, and service clients
