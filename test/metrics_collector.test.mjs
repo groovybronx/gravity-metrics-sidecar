@@ -556,3 +556,121 @@ test("collectConversationMetrics validates ID before RPCs, handles http:// LS ad
     resetCachesForTest();
   }
 });
+
+test("collectContextSources ignores .DS_Store and regular files in skill directories without ENOTDIR warnings", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gm-dsstore-"));
+  try {
+    const skillsDir = join(dir, ".agents", "skills");
+    mkdirSync(skillsDir, { recursive: true });
+    writeFileSync(join(skillsDir, ".DS_Store"), "binary-junk", "utf-8");
+    writeFileSync(join(skillsDir, "README.txt"), "not a skill dir", "utf-8");
+
+    resetCachesForTest();
+    const sources = collectContextSources(null, dir, { forceRefresh: true });
+    assert.equal(
+      sources.warnings.some(
+        (w) => w.includes("ENOTDIR") || w.includes(".DS_Store"),
+      ),
+      false,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseTranscriptMetrics builds growthAnalysis drivers, levers, and per-step tool attribution", () => {
+  const lines = [
+    JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      content: "Analyze this project",
+      created_at: "2026-12-06T10:00:00Z",
+    }),
+    JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      model: "gemini-4-neon-high",
+      input_tokens: 21000,
+      cache_read_tokens: 0,
+      output_tokens: 200,
+      tool_calls: [
+        {
+          name: "read_file",
+          args: { Path: '"/Users/dev/.gemini/skills/chronicle/SKILL.md"' },
+        },
+        {
+          name: "read_file",
+          args: { Path: '"/src/bigFile.ts"' },
+        },
+      ],
+      created_at: "2026-12-06T10:00:05Z",
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: "GENERIC",
+      content: "x".repeat(24000),
+      created_at: "2026-12-06T10:00:06Z",
+    }),
+    JSON.stringify({
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      model: "gemini-4-neon-high",
+      input_tokens: 8000,
+      cache_read_tokens: 21000,
+      output_tokens: 150,
+      tool_calls: [
+        {
+          name: "read_file",
+          args: {
+            Path: '"/src/targeted.ts"',
+            StartLine: 10,
+            EndLine: 80,
+          },
+        },
+      ],
+      created_at: "2026-12-06T10:00:10Z",
+    }),
+    JSON.stringify({
+      step_index: 4,
+      type: "GENERIC",
+      content: "y".repeat(800),
+      created_at: "2026-12-06T10:00:11Z",
+    }),
+    JSON.stringify({
+      step_index: 5,
+      type: "PLANNER_RESPONSE",
+      model: "gemini-4-hydrogen-medium",
+      input_tokens: 30000,
+      cache_read_tokens: 0,
+      output_tokens: 100,
+      tool_calls: [],
+      created_at: "2026-12-06T10:00:15Z",
+    }),
+  ].join("\n");
+
+  const m = parseTranscriptMetrics(lines);
+  assert.equal(m.timeline.length, 3);
+
+  // Step 3 was caused by Step 1's unbounded reads (chronicle/SKILL.md + bigFile.ts)
+  const step3 = m.timeline[1];
+  assert.equal(step3.contextDelta, 8000);
+  assert.equal(step3.hasUnboundedRead, true);
+  assert.equal(step3.hasSkillRead, true);
+  assert.equal(step3.toolOutputTokens, 6000);
+  assert.equal(step3.causedByTools.length, 2);
+  assert.equal(step3.causedByTools[0].bounded, false);
+
+  // Step 5 had bounded read from Step 3, plus model switch + cache miss
+  const step5 = m.timeline[2];
+  assert.equal(step5.hasUnboundedRead, false);
+  assert.equal(step5.isModelSwitch, true);
+  assert.equal(step5.isCacheMiss, true);
+
+  const driverIds = m.growthAnalysis.drivers.map((d) => d.id);
+  assert.ok(driverIds.includes("initial-floor"));
+  assert.ok(driverIds.includes("skill-reads"));
+  assert.ok(driverIds.includes("unbounded-reads"));
+  assert.ok(driverIds.includes("cache-drops"));
+  assert.ok(m.growthAnalysis.levers.length >= 3);
+  assert.equal(m.growthAnalysis.topSpikes[0].snowballTokens, 8000);
+});

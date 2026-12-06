@@ -9,20 +9,18 @@ const state = {
   pollCycle: 0,
   requestSeq: 0,
   conversations: [],
-  convsSource: "",
-  convsFilter: "",
-  skillsFilter: "",
+  stepsFilter: "ALL",
+  openSteps: new Set(),
   injTagFilter: "ALL",
   openInjections: new Set(),
   lastInjectionsKey: "",
   lastInjectionsData: [],
   lastConvSelectSig: "",
   lastQuotaSig: "",
-  lastToolsSig: "",
+  lastStepsSig: "",
   lastTimelineSig: "",
   lastTimelineLen: 0,
   lastSnapshot: null,
-  lastSkills: [],
 };
 
 const el = (id) => document.getElementById(id);
@@ -538,6 +536,40 @@ function renderChart(timeline) {
   svg.setAttribute("class", "chart-svg");
   svg.style.width = w > 400 ? `${w}px` : "100%";
 
+  const defs = document.createElementNS(svgNS, "defs");
+  const makeGrad = (id, topColor, bottomColor) => {
+    const grad = document.createElementNS(svgNS, "linearGradient");
+    grad.setAttribute("id", id);
+    grad.setAttribute("x1", "0");
+    grad.setAttribute("y1", "0");
+    grad.setAttribute("x2", "0");
+    grad.setAttribute("y2", "1");
+    const s1 = document.createElementNS(svgNS, "stop");
+    s1.setAttribute("offset", "0%");
+    s1.setAttribute("stop-color", topColor);
+    const s2 = document.createElementNS(svgNS, "stop");
+    s2.setAttribute("offset", "100%");
+    s2.setAttribute("stop-color", bottomColor);
+    grad.appendChild(s1);
+    grad.appendChild(s2);
+    return grad;
+  };
+  defs.appendChild(
+    makeGrad(
+      "gmGradCache",
+      "var(--gm-cache)",
+      "color-mix(in srgb, var(--gm-cache) 55%, var(--gm-primary))",
+    ),
+  );
+  defs.appendChild(
+    makeGrad(
+      "gmGradInput",
+      "var(--gm-input)",
+      "color-mix(in srgb, var(--gm-input) 60%, var(--gm-output))",
+    ),
+  );
+  svg.appendChild(defs);
+
   for (const frac of [0.25, 0.5, 0.75, 1]) {
     const y = padTop + usableH * (1 - frac);
     const line = document.createElementNS(svgNS, "line");
@@ -647,7 +679,7 @@ function renderChart(timeline) {
     rectCache.setAttribute("y", String(yBase - cacheH));
     rectCache.setAttribute("width", String(barW));
     rectCache.setAttribute("height", String(cacheH));
-    rectCache.setAttribute("fill", "var(--gm-cache)");
+    rectCache.setAttribute("fill", "url(#gmGradCache)");
     rectCache.setAttribute("rx", "1.5");
 
     const rectInput = document.createElementNS(svgNS, "rect");
@@ -656,7 +688,7 @@ function renderChart(timeline) {
     rectInput.setAttribute("y", String(yTop));
     rectInput.setAttribute("width", String(barW));
     rectInput.setAttribute("height", String(inputH));
-    rectInput.setAttribute("fill", "var(--gm-input)");
+    rectInput.setAttribute("fill", "url(#gmGradInput)");
     rectInput.setAttribute("rx", "1.5");
 
     group.appendChild(hitRect);
@@ -751,72 +783,334 @@ function renderMetadata(snapshot) {
   }
 }
 
-function renderTools(metrics) {
-  const list = el("tools-list");
-  const countBadge = el("tab-tools-count");
-  const totalLabel = el("tools-total-label");
+function getStepFilters(timeline, growthAnalysis) {
+  const spikeSet = new Set(
+    (growthAnalysis?.topSpikes || []).map((s) => s.stepIndex),
+  );
+  const spikeThreshold = growthAnalysis?.spikeThreshold ?? 4000;
+  return [
+    { id: "ALL", label: `All (${timeline.length})` },
+    {
+      id: "SPIKES",
+      label: `Spikes (${timeline.filter((s) => s.contextDelta >= spikeThreshold || spikeSet.has(s.stepIndex)).length})`,
+    },
+    {
+      id: "CACHE_MISS",
+      label: `Cache drops (${timeline.filter((s) => s.isCacheMiss).length})`,
+    },
+    {
+      id: "UNBOUNDED",
+      label: `Unbounded reads (${timeline.filter((s) => s.hasUnboundedRead).length})`,
+    },
+  ];
+}
 
-  const tools = metrics?.tools || [];
-  const totalCalls = metrics?.totals?.toolCallsCount || 0;
-  countBadge.textContent = String(totalCalls);
-  totalLabel.textContent = `${totalCalls} call${totalCalls === 1 ? "" : "s"}`;
+function renderSteps(metrics) {
+  const timeline = metrics?.timeline || [];
+  const analysis = metrics?.growthAnalysis || null;
+  const countBadge = el("tab-steps-count");
+  const driversCount = el("steps-drivers-count");
+  const driversList = el("steps-drivers-list");
+  const leversBox = el("steps-levers-box");
+  const leversList = el("steps-levers-list");
+  const summaryEl = el("steps-summary");
+  const filtersEl = el("steps-filters");
+  const chipsEl = el("steps-filter-chips");
+  const toggleAllBtn = el("steps-toggle-all");
+  const stepsList = el("steps-list");
 
-  if (tools.length === 0) {
-    state.lastToolsSig = "";
-    list.replaceChildren();
+  countBadge.textContent = String(timeline.length);
+
+  const drivers = analysis?.drivers || [];
+  const levers = analysis?.levers || [];
+  driversCount.textContent = `${drivers.length} driver${drivers.length === 1 ? "" : "s"}`;
+
+  driversList.replaceChildren();
+  if (timeline.length === 0) {
     const p = document.createElement("p");
     p.className = "empty-note";
-    p.textContent = "No tool calls recorded yet.";
-    list.appendChild(p);
+    p.textContent = "Waiting for planner steps…";
+    driversList.appendChild(p);
+  } else if (drivers.length === 0) {
+    const okRow = document.createElement("div");
+    okRow.className = "driver-card severity-ok";
+    const title = document.createElement("div");
+    title.className = "driver-title";
+    title.textContent = "Healthy context growth";
+    const sub = document.createElement("div");
+    sub.className = "driver-summary";
+    sub.textContent =
+      "No major unbounded reads, spike anomalies, or cache invalidations detected.";
+    okRow.appendChild(title);
+    okRow.appendChild(sub);
+    driversList.appendChild(okRow);
+  } else {
+    for (const drv of drivers) {
+      const card = document.createElement("div");
+      card.className = `driver-card severity-${drv.severity || "medium"}`;
+
+      const top = document.createElement("div");
+      top.className = "row-top";
+
+      const title = document.createElement("span");
+      title.className = "driver-title";
+      title.textContent = drv.title;
+
+      const badge = document.createElement("span");
+      badge.className = `driver-badge severity-${drv.severity || "medium"}`;
+      badge.textContent =
+        drv.tokensImpact > 0
+          ? `${formatCompact(drv.tokensImpact)} tok`
+          : drv.severity;
+
+      top.appendChild(title);
+      top.appendChild(badge);
+
+      const summary = document.createElement("div");
+      summary.className = "driver-summary";
+      summary.textContent = drv.summary;
+
+      card.appendChild(top);
+      card.appendChild(summary);
+      driversList.appendChild(card);
+    }
+  }
+
+  leversList.replaceChildren();
+  if (levers.length > 0) {
+    leversBox.classList.remove("hidden");
+    for (const lever of levers) {
+      const li = document.createElement("li");
+      li.textContent = lever;
+      leversList.appendChild(li);
+    }
+  } else {
+    leversBox.classList.add("hidden");
+  }
+
+  const avgDelta = analysis?.avgPositiveDelta ?? 0;
+  summaryEl.textContent =
+    timeline.length > 0
+      ? `${timeline.length} step${timeline.length === 1 ? "" : "s"} · avg +${formatCompact(avgDelta)}/step`
+      : "0 steps";
+
+  if (timeline.length === 0) {
+    state.lastStepsSig = "";
+    filtersEl.classList.add("hidden");
+    stepsList.replaceChildren();
+    const p = document.createElement("p");
+    p.className = "empty-note";
+    p.textContent = "No planner steps recorded yet.";
+    stepsList.appendChild(p);
     return;
   }
 
-  const maxCount = Math.max(1, tools[0].count);
-  const sig = tools.map((t) => t.name).join("|");
-  if (sig === state.lastToolsSig && list.children.length === tools.length) {
-    tools.forEach((tool, idx) => {
-      const row = list.children[idx];
-      const countEl = row.querySelector(".muted-inline");
-      const fill = row.querySelector(".bar-fill");
-      if (countEl) countEl.textContent = String(tool.count);
-      if (fill) {
-        fill.style.width = `${Math.round((tool.count / maxCount) * 100)}%`;
-      }
+  filtersEl.classList.remove("hidden");
+  const spikeThreshold = analysis?.spikeThreshold ?? 4000;
+  const sig = `${state.stepsFilter}|${timeline.length}|${timeline[timeline.length - 1]?.contextTotal ?? 0}`;
+  if (sig === state.lastStepsSig) return;
+  state.lastStepsSig = sig;
+
+  chipsEl.replaceChildren();
+  for (const f of getStepFilters(timeline, analysis)) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className =
+      state.stepsFilter === f.id ? "filter-chip is-active" : "filter-chip";
+    chip.textContent = f.label;
+    chip.addEventListener("click", () => {
+      state.stepsFilter = f.id;
+      state.lastStepsSig = "";
+      renderSteps(state.lastSnapshot?.metrics);
     });
+    chipsEl.appendChild(chip);
+  }
+
+  const filtered = timeline.filter((step) => {
+    if (state.stepsFilter === "SPIKES")
+      return step.contextDelta >= spikeThreshold;
+    if (state.stepsFilter === "CACHE_MISS") return step.isCacheMiss;
+    if (state.stepsFilter === "UNBOUNDED") return step.hasUnboundedRead;
+    return true;
+  });
+
+  const allOpen =
+    filtered.length > 0 &&
+    filtered.every((s) => state.openSteps.has(s.stepIndex));
+  toggleAllBtn.textContent = allOpen ? "Collapse all" : "Expand all";
+  toggleAllBtn.onclick = () => {
+    if (allOpen) {
+      for (const s of filtered) state.openSteps.delete(s.stepIndex);
+    } else {
+      for (const s of filtered) state.openSteps.add(s.stepIndex);
+    }
+    state.lastStepsSig = "";
+    renderSteps(state.lastSnapshot?.metrics);
+  };
+
+  stepsList.replaceChildren();
+  if (filtered.length === 0) {
+    const p = document.createElement("p");
+    p.className = "empty-note";
+    p.textContent = "No steps match the selected filter.";
+    stepsList.appendChild(p);
     return;
   }
 
-  state.lastToolsSig = sig;
-  list.replaceChildren();
-  for (const tool of tools) {
-    const row = document.createElement("div");
-    row.className = "bar-row";
+  for (const step of filtered) {
+    const details = document.createElement("details");
+    details.className = "step-card";
+    if (state.openSteps.has(step.stepIndex)) {
+      details.open = true;
+    }
+    details.addEventListener("toggle", () => {
+      if (details.open) state.openSteps.add(step.stepIndex);
+      else state.openSteps.delete(step.stepIndex);
+    });
 
-    const top = document.createElement("div");
-    top.className = "bar-row-top";
+    const summary = document.createElement("summary");
+    summary.className = "step-summary";
 
-    const nameEl = document.createElement("span");
-    nameEl.className = "mono-inline";
-    nameEl.textContent = tool.name;
+    const left = document.createElement("div");
+    left.className = "step-summary-left";
 
-    const countEl = document.createElement("span");
-    countEl.className = "muted-inline";
-    countEl.textContent = String(tool.count);
+    const stepNum = document.createElement("span");
+    stepNum.className = "step-index mono-inline";
+    stepNum.textContent = `Step ${step.stepIndex}`;
 
-    top.appendChild(nameEl);
-    top.appendChild(countEl);
+    const ctxSpan = document.createElement("span");
+    ctxSpan.className = "step-ctx mono-inline";
+    const ctxVal = document.createElement("span");
+    ctxVal.className = "step-ctx-val";
+    ctxVal.textContent = formatCompact(step.contextTotal);
+    const ctxUnit = document.createElement("span");
+    ctxUnit.className = "step-ctx-unit";
+    ctxUnit.textContent = "ctx";
+    ctxSpan.appendChild(ctxVal);
+    ctxSpan.appendChild(ctxUnit);
 
-    const track = document.createElement("div");
-    track.className = "bar-track";
+    const deltaSpan = document.createElement("span");
+    const deltaClass =
+      step.contextDelta >= spikeThreshold
+        ? "step-delta is-spike"
+        : step.contextDelta < 0
+          ? "step-delta is-drop"
+          : step.contextDelta > 0
+            ? "step-delta is-growth"
+            : "step-delta is-zero";
+    deltaSpan.className = `${deltaClass} mono-inline`;
+    deltaSpan.textContent =
+      step.contextDelta === 0
+        ? "0 tok"
+        : `${step.contextDelta > 0 ? "+" : ""}${formatCompact(step.contextDelta)} tok`;
 
-    const fill = document.createElement("div");
-    fill.className = "bar-fill";
-    fill.style.width = `${Math.round((tool.count / maxCount) * 100)}%`;
+    left.appendChild(stepNum);
+    left.appendChild(ctxSpan);
+    left.appendChild(deltaSpan);
 
-    track.appendChild(fill);
-    row.appendChild(top);
-    row.appendChild(track);
-    list.appendChild(row);
+    const right = document.createElement("div");
+    right.className = "step-summary-right";
+
+    const flags = [];
+    if (step.hasUnboundedRead) flags.push(["Full read", "warn"]);
+    if (step.isCacheMiss) flags.push(["Cache miss", "danger"]);
+    if (step.isModelSwitch) flags.push(["Switch", "info"]);
+    if (step.isCompaction) flags.push(["Compaction", "ok"]);
+
+    for (const [label, kind] of flags) {
+      const tag = document.createElement("span");
+      tag.className = `step-tag tag-${kind}`;
+      tag.textContent = label;
+      right.appendChild(tag);
+    }
+
+    const cacheEl = document.createElement("span");
+    cacheEl.className = "step-cache-rate mono-inline";
+    cacheEl.textContent = `${step.cacheHitRate ?? 0}% cache`;
+    right.appendChild(cacheEl);
+
+    summary.appendChild(left);
+    summary.appendChild(right);
+    details.appendChild(summary);
+
+    const body = document.createElement("div");
+    body.className = "step-body";
+
+    const breakdown = document.createElement("div");
+    breakdown.className = "step-breakdown";
+
+    const breakdownItems = [
+      ["Cache", formatCompact(step.cacheReadTokens), "cache"],
+      ["Uncached", formatCompact(step.inputTokens), "uncached"],
+      ["Out", formatCompact(step.outputTokens), "out"],
+    ];
+    if (step.toolOutputTokens > 0) {
+      breakdownItems.push([
+        "Tool out",
+        `~${formatCompact(step.toolOutputTokens)}`,
+        "out",
+      ]);
+    }
+    if (step.injectionTokens > 0) {
+      breakdownItems.push([
+        "Inj",
+        `~${formatCompact(step.injectionTokens)}`,
+        "tokens",
+      ]);
+    }
+
+    for (const [label, value, tone] of breakdownItems) {
+      const chip = document.createElement("span");
+      chip.className = `step-metric-chip tone-${tone}`;
+
+      const lbl = document.createElement("span");
+      lbl.className = "step-metric-label";
+      lbl.textContent = label;
+
+      const val = document.createElement("span");
+      val.className = "step-metric-val mono-inline";
+      val.textContent = value;
+
+      chip.appendChild(lbl);
+      chip.appendChild(val);
+      breakdown.appendChild(chip);
+    }
+    body.appendChild(breakdown);
+
+    const causedTools = step.causedByTools || [];
+    if (causedTools.length > 0) {
+      const toolsTitle = document.createElement("div");
+      toolsTitle.className = "step-subhead";
+      toolsTitle.textContent = "Incoming tool results causing this step:";
+      body.appendChild(toolsTitle);
+
+      const ul = document.createElement("ul");
+      ul.className = "step-tools-list";
+      for (const t of causedTools) {
+        const li = document.createElement("li");
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "mono-inline";
+        const range =
+          t.name === "read_file"
+            ? t.bounded
+              ? ` (L${t.startLine || 1}–L${t.endLine || "?"})`
+              : " (full file)"
+            : "";
+        nameSpan.textContent = `${t.name}${t.target ? `: ${t.target}` : ""}${range}`;
+        li.appendChild(nameSpan);
+        if (t.name === "read_file" && !t.bounded) {
+          const warn = document.createElement("span");
+          warn.className = "step-tag tag-warn";
+          warn.textContent = t.isSkillRead ? "SKILL.md" : "unbounded";
+          li.appendChild(warn);
+        }
+        ul.appendChild(li);
+      }
+      body.appendChild(ul);
+    }
+
+    details.appendChild(body);
+    stepsList.appendChild(details);
   }
 }
 
@@ -1043,69 +1337,13 @@ function renderInjectionsList(injections) {
   });
 }
 
-function renderSkillsList(skills) {
-  const skillsList = el("sys-skills-list");
-  skillsList.replaceChildren();
-  const q = state.skillsFilter.trim().toLowerCase();
-  const filtered = q
-    ? skills.filter(
-        (sk) =>
-          sk.name?.toLowerCase().includes(q) ||
-          sk.description?.toLowerCase().includes(q) ||
-          sk.scope?.toLowerCase().includes(q),
-      )
-    : skills;
-
-  if (filtered.length === 0 && skills.length > 0) {
-    const p = document.createElement("p");
-    p.className = "empty-note";
-    p.textContent = "No skills match filter.";
-    skillsList.appendChild(p);
-    return;
-  }
-
-  for (const sk of filtered) {
-    const row = document.createElement("div");
-    row.className = "flat-row";
-
-    const top = document.createElement("div");
-    top.className = "row-top";
-
-    const title = document.createElement("span");
-    title.className = "row-title mono-inline";
-    title.textContent = sk.name;
-
-    const meta = document.createElement("span");
-    meta.className = "row-meta";
-    meta.textContent = sk.scope;
-
-    top.appendChild(title);
-    top.appendChild(meta);
-    row.appendChild(top);
-
-    if (sk.description) {
-      const sub = document.createElement("div");
-      sub.className = "row-sub";
-      sub.textContent = sk.description;
-      row.appendChild(sub);
-    }
-    skillsList.appendChild(row);
-  }
-}
-
 function renderSystemSources(snapshot) {
   const est = snapshot.metrics?.systemPromptEstimate;
   const injections = snapshot.metrics?.systemInjections || [];
   const totalInj = snapshot.metrics?.systemInjectionsTotal ?? injections.length;
-  const sources = snapshot.contextSources || {
-    rules: [],
-    skills: [],
-    mcpServers: [],
-    warnings: [],
-  };
+  const warnings = snapshot.contextSources?.warnings || [];
 
   const warnBanner = el("sys-warnings");
-  const warnings = sources.warnings || [];
   if (warnings.length > 0) {
     warnBanner.textContent = warnings.join(" · ");
     warnBanner.classList.remove("hidden");
@@ -1113,7 +1351,7 @@ function renderSystemSources(snapshot) {
     warnBanner.classList.add("hidden");
   }
 
-  el("tab-system-count").textContent = String(totalInj + sources.rules.length);
+  el("tab-system-count").textContent = String(totalInj);
 
   el("sys-base-tokens").textContent =
     est?.baseSystemTokensEst != null
@@ -1169,66 +1407,6 @@ function renderSystemSources(snapshot) {
     state.lastInjectionsData = injections;
     renderInjectionsList(injections);
   }
-
-  const rulesList = el("sys-rules-list");
-  el("sys-rules-count").textContent = String(sources.rules.length);
-  rulesList.replaceChildren();
-  if (sources.rules.length === 0) {
-    const p = document.createElement("p");
-    p.className = "empty-note";
-    p.textContent = "No rule files found.";
-    rulesList.appendChild(p);
-  } else {
-    for (const rule of sources.rules) {
-      const row = document.createElement("div");
-      row.className = "flat-row";
-
-      const top = document.createElement("div");
-      top.className = "row-top";
-
-      const title = document.createElement("span");
-      title.className = "row-title mono-inline";
-      title.textContent = rule.path;
-
-      const meta = document.createElement("span");
-      meta.className = "row-meta";
-      meta.textContent = `${rule.scope} · ~${formatCompact(rule.estimatedTokens)} tok`;
-
-      top.appendChild(title);
-      top.appendChild(meta);
-      row.appendChild(top);
-      rulesList.appendChild(row);
-    }
-  }
-
-  el("sys-sources-summary").textContent =
-    `${sources.skills.length} skills, ${sources.mcpServers.length} MCP`;
-
-  const mcpList = el("sys-mcp-list");
-  mcpList.replaceChildren();
-  for (const srv of sources.mcpServers) {
-    const row = document.createElement("div");
-    row.className = "flat-row";
-
-    const top = document.createElement("div");
-    top.className = "row-top";
-
-    const title = document.createElement("span");
-    title.className = "row-title mono-inline";
-    title.textContent = `MCP: ${srv.name}`;
-
-    const meta = document.createElement("span");
-    meta.className = srv.disabled ? "row-meta" : "row-meta is-running";
-    meta.textContent = srv.disabled ? "Disabled" : srv.transport;
-
-    top.appendChild(title);
-    top.appendChild(meta);
-    row.appendChild(top);
-    mcpList.appendChild(row);
-  }
-
-  state.lastSkills = sources.skills;
-  renderSkillsList(sources.skills);
 }
 
 function renderConvSelect(convs) {
@@ -1267,77 +1445,6 @@ function renderConvSelect(convs) {
     synthetic.textContent = `Session (${state.selectedConvId.slice(0, 8)})`;
     synthetic.selected = true;
     select.appendChild(synthetic);
-  }
-}
-
-function renderConversationsList(payload) {
-  const list = el("convs-list");
-  const sourceEl = el("convs-source");
-  const countBadge = el("tab-convs-count");
-
-  if (payload) {
-    state.conversations = payload.conversations || [];
-    state.convsSource = payload.source || "";
-  }
-
-  const convs = state.conversations;
-  countBadge.textContent = String(convs.length);
-  sourceEl.textContent = state.convsSource;
-
-  renderConvSelect(convs);
-
-  const currentVal = activeConvId();
-  const q = state.convsFilter.trim().toLowerCase();
-  const filtered = q
-    ? convs.filter(
-        (c) =>
-          c.title?.toLowerCase().includes(q) || c.id?.toLowerCase().includes(q),
-      )
-    : convs;
-
-  list.replaceChildren();
-  if (filtered.length === 0) {
-    const p = document.createElement("p");
-    p.className = "empty-note";
-    p.textContent =
-      convs.length === 0
-        ? "No conversations found."
-        : "No conversations match filter.";
-    list.appendChild(p);
-    return;
-  }
-
-  for (const c of filtered) {
-    const row = document.createElement("div");
-    row.className =
-      c.id === currentVal
-        ? "flat-row clickable is-active"
-        : "flat-row clickable";
-    makeRowInteractive(row, () => selectConversation(c.id));
-
-    const top = document.createElement("div");
-    top.className = "row-top";
-
-    const title = document.createElement("span");
-    title.className = "row-title";
-    title.textContent = c.title || c.id;
-
-    const meta = document.createElement("span");
-    const running = c.runState === "RUN_STATE_RUNNING";
-    meta.className = running ? "row-meta is-running" : "row-meta";
-    meta.textContent = running ? "Running" : c.runState ? "Idle" : "Local";
-
-    top.appendChild(title);
-    top.appendChild(meta);
-
-    const sub = document.createElement("div");
-    sub.className = "row-sub mono-inline";
-    const relTime = formatRelativeTime(c.updateTime);
-    sub.textContent = [c.id.slice(0, 12), relTime].filter(Boolean).join(" · ");
-
-    row.appendChild(top);
-    row.appendChild(sub);
-    list.appendChild(row);
   }
 }
 
@@ -1420,7 +1527,7 @@ async function refreshAll({
       renderQuota(snapshot.userQuota, snapshot.metrics?.model);
       renderChart(snapshot.metrics?.timeline || []);
       renderMetadata(snapshot);
-      renderTools(snapshot.metrics);
+      renderSteps(snapshot.metrics);
       renderSubagents(snapshot);
       renderSystemSources(snapshot);
 
@@ -1441,7 +1548,8 @@ async function refreshAll({
       convsRes.status === "fulfilled" &&
       convsRes.value
     ) {
-      renderConversationsList(convsRes.value);
+      state.conversations = convsRes.value.conversations || [];
+      renderConvSelect(state.conversations);
     }
   } finally {
     if (seq === state.requestSeq) {
@@ -1471,10 +1579,6 @@ function activateTab(btn) {
     panel.classList.toggle("active", active);
     panel.hidden = !active;
   });
-
-  if (target === "conversations") {
-    refreshAll({ includeConversations: true });
-  }
 }
 
 function setupTabs() {
@@ -1523,14 +1627,6 @@ el("conv-select").addEventListener("change", (e) =>
 el("context-limit-select").addEventListener("change", (e) => {
   state.contextLimitOverride = e.target.value;
   refreshAll({ includeConversations: false });
-});
-el("convs-search").addEventListener("input", (e) => {
-  state.convsFilter = e.target.value;
-  renderConversationsList(null);
-});
-el("skills-search").addEventListener("input", (e) => {
-  state.skillsFilter = e.target.value;
-  renderSkillsList(state.lastSkills);
 });
 
 setupTabs();

@@ -79,10 +79,20 @@ export function inferContextLimit(model) {
  * Safely list directory entries without throwing on missing/unreadable dirs.
  * @param {string} dirPath
  * @param {string[] | null} [warnings]
+ * @param {{ dirsOnly?: boolean }} [options]
  * @returns {string[]}
  */
-function safeReaddir(dirPath, warnings = null) {
+function safeReaddir(dirPath, warnings = null, options = {}) {
   try {
+    if (options.dirsOnly) {
+      return readdirSync(dirPath, { withFileTypes: true })
+        .filter(
+          (entry) =>
+            !entry.name.startsWith(".") &&
+            (entry.isDirectory() || entry.isSymbolicLink()),
+        )
+        .map((entry) => entry.name);
+    }
     return readdirSync(dirPath);
   } catch (err) {
     if (warnings && err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
@@ -95,7 +105,7 @@ function safeReaddir(dirPath, warnings = null) {
 }
 
 /**
- * Read an optional UTF-8 file, ignoring ENOENT and recording other errors as warnings.
+ * Read an optional UTF-8 file, ignoring ENOENT/ENOTDIR and recording other errors as warnings.
  * @param {string} filePath
  * @param {string[]} warnings
  * @returns {string | null}
@@ -104,7 +114,7 @@ function readOptionalFile(filePath, warnings) {
   try {
     return readFileSync(filePath, "utf-8");
   } catch (err) {
-    if (err?.code !== "ENOENT") {
+    if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
       warnings.push(
         `Failed to read ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -272,6 +282,11 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
   let currentOutputTokens = 0;
   let currentThinkingTokens = 0;
 
+  let pendingToolOutputTokens = 0;
+  let pendingInjectionTokens = 0;
+  let pendingUserTokens = 0;
+  let pendingTools = [];
+
   for (const line of lines) {
     let entry;
     try {
@@ -307,12 +322,23 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
         entry.created_at ?? null,
       );
       systemInjections.push(...extracted);
+      for (const inj of extracted) {
+        pendingInjectionTokens += inj.estimatedTokens || 0;
+      }
+      if (entry.type === "GENERIC") {
+        pendingToolOutputTokens += estimateTokens(entry.content);
+      } else if (entry.type === "SYSTEM_MESSAGE" && extracted.length === 0) {
+        pendingInjectionTokens += estimateTokens(entry.content);
+      }
     }
 
     if (entry.type === "USER_INPUT") {
       userTurns += 1;
-      if (!firstUserContent && typeof entry.content === "string") {
-        firstUserContent = entry.content;
+      if (typeof entry.content === "string") {
+        pendingUserTokens += estimateTokens(entry.content);
+        if (!firstUserContent) {
+          firstUserContent = entry.content;
+        }
       }
     }
 
@@ -344,11 +370,13 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
       const calls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
       totalToolCalls += calls.length;
       const stepTools = [];
+      const stepToolDetails = [];
 
       for (const call of calls) {
         const name =
           typeof call?.name === "string" && call.name ? call.name : "unknown";
         stepTools.push(name);
+        stepToolDetails.push(summarizeToolCall(name, call?.args));
         toolCounts.set(name, (toolCounts.get(name) || 0) + 1);
 
         if (call.args && typeof call.args === "object") {
@@ -391,6 +419,10 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
 
       const stepModel = entry.model ?? model;
       const contextTotal = inputTokens + cacheReadTokens;
+      const stepCacheHitRate =
+        contextTotal > 0
+          ? Number(((cacheReadTokens / contextTotal) * 100).toFixed(1))
+          : 0;
       const prev = timeline.length > 0 ? timeline[timeline.length - 1] : null;
       const contextDelta = prev ? contextTotal - prev.contextTotal : 0;
       const isCompaction = Boolean(
@@ -399,6 +431,17 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
       const isModelSwitch = Boolean(
         prev && stepModel && prev.model && stepModel !== prev.model,
       );
+      const isCacheMiss = Boolean(
+        prev &&
+        prev.contextTotal >= 10000 &&
+        ((cacheReadTokens === 0 && inputTokens > 0) ||
+          (prev.cacheHitRate >= 50 && stepCacheHitRate < 35)),
+      );
+      const causedByTools = prev ? pendingTools : [];
+      const hasUnboundedRead = causedByTools.some(
+        (t) => t.name === "read_file" && !t.bounded,
+      );
+      const hasSkillRead = causedByTools.some((t) => t.isSkillRead);
 
       timeline.push({
         stepIndex: entry.step_index ?? timeline.length,
@@ -410,11 +453,25 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
         thinkingTokens,
         contextTotal,
         contextDelta,
+        cacheHitRate: stepCacheHitRate,
         isCompaction,
         isModelSwitch,
+        isCacheMiss,
+        hasUnboundedRead,
+        hasSkillRead,
+        toolOutputTokens: prev ? pendingToolOutputTokens : 0,
+        injectionTokens: prev ? pendingInjectionTokens : 0,
+        userTokens: prev ? pendingUserTokens : 0,
+        causedByTools,
         toolCount: calls.length,
         tools: stepTools,
+        toolDetails: stepToolDetails,
       });
+
+      pendingToolOutputTokens = 0;
+      pendingInjectionTokens = 0;
+      pendingUserTokens = 0;
+      pendingTools = stepToolDetails;
     }
   }
 
@@ -508,8 +565,290 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
     systemInjections: cappedSystemInjections,
     systemInjectionsTotal,
     timeline,
+    growthAnalysis: buildGrowthAnalysis(timeline, firstPlannerInputTokens),
     tools,
     invokedSubagents: subagents,
+  };
+}
+
+/**
+ * Summarize a tool call for per-step context growth attribution.
+ * @param {string} name
+ * @param {Record<string, unknown> | undefined} args
+ * @returns {{ name: string, target: string, bounded: boolean, startLine: number | null, endLine: number | null, isSkillRead: boolean }}
+ */
+function summarizeToolCall(name, args) {
+  const safeArgs = args && typeof args === "object" ? args : {};
+  if (name === "read_file") {
+    const rawPath = stripQuotes(safeArgs.Path);
+    const startLine = Number(safeArgs.StartLine) || null;
+    const endLine = Number(safeArgs.EndLine) || null;
+    const parts = rawPath.split(/[\\/]/).filter(Boolean);
+    const isSkillRead = /(?:^|[\\/])SKILL\.md$/i.test(rawPath);
+    const target =
+      isSkillRead && parts.length >= 2
+        ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
+        : parts[parts.length - 1] || rawPath || "file";
+    return {
+      name,
+      target,
+      bounded: Boolean(startLine || endLine),
+      startLine,
+      endLine,
+      isSkillRead,
+    };
+  }
+  if (name === "run_command") {
+    const cmd =
+      stripQuotes(safeArgs.toolSummary) || stripQuotes(safeArgs.CommandLine);
+    return {
+      name,
+      target: cmd.length > 64 ? `${cmd.slice(0, 64)}…` : cmd,
+      bounded: true,
+      startLine: null,
+      endLine: null,
+      isSkillRead: false,
+    };
+  }
+  if (name === "call_mcp_tool") {
+    const target = [
+      stripQuotes(safeArgs.ServerName),
+      stripQuotes(safeArgs.ToolName),
+    ]
+      .filter(Boolean)
+      .join("/");
+    return {
+      name,
+      target,
+      bounded: true,
+      startLine: null,
+      endLine: null,
+      isSkillRead: false,
+    };
+  }
+  if (name === "edit_file" || name === "write_file") {
+    const rawPath = stripQuotes(safeArgs.Path);
+    const parts = rawPath.split(/[\\/]/).filter(Boolean);
+    return {
+      name,
+      target: parts[parts.length - 1] || rawPath,
+      bounded: true,
+      startLine: null,
+      endLine: null,
+      isSkillRead: false,
+    };
+  }
+  if (name === "invoke_subagent") {
+    const target = [stripQuotes(safeArgs.TypeName), stripQuotes(safeArgs.Role)]
+      .filter(Boolean)
+      .join(": ");
+    return {
+      name,
+      target,
+      bounded: true,
+      startLine: null,
+      endLine: null,
+      isSkillRead: false,
+    };
+  }
+  return {
+    name,
+    target: "",
+    bounded: true,
+    startLine: null,
+    endLine: null,
+    isSkillRead: false,
+  };
+}
+
+/**
+ * Analyze per-step context growth to surface root causes and optimization levers.
+ * @param {Array<object>} timeline
+ * @param {number | null} firstPlannerInputTokens
+ * @returns {object}
+ */
+function buildGrowthAnalysis(timeline, firstPlannerInputTokens) {
+  const initialFloorTokens = firstPlannerInputTokens ?? 0;
+  const positiveDeltas = timeline
+    .slice(1)
+    .map((s) => s.contextDelta)
+    .filter((d) => d > 0);
+  const avgPositiveDelta =
+    positiveDeltas.length > 0
+      ? Math.round(
+          positiveDeltas.reduce((a, b) => a + b, 0) / positiveDeltas.length,
+        )
+      : 0;
+  const spikeThreshold = Math.max(4000, Math.round(avgPositiveDelta * 1.5));
+
+  const spikeSteps = [];
+  const unboundedReadSteps = [];
+  const cacheDropSteps = [];
+
+  for (let i = 1; i < timeline.length; i++) {
+    const step = timeline[i];
+    const remainingSteps = timeline.length - 1 - i;
+    if (step.contextDelta >= spikeThreshold) {
+      spikeSteps.push({
+        stepIndex: step.stepIndex,
+        contextDelta: step.contextDelta,
+        snowballTokens: Math.max(0, step.contextDelta * remainingSteps),
+        remainingSteps,
+        toolOutputTokens: step.toolOutputTokens,
+        injectionTokens: step.injectionTokens,
+        causedByTools: step.causedByTools,
+      });
+    }
+    if (step.hasUnboundedRead && step.contextDelta > 0) {
+      const unboundedFiles = step.causedByTools
+        .filter((t) => t.name === "read_file" && !t.bounded)
+        .map((t) => t.target);
+      unboundedReadSteps.push({
+        stepIndex: step.stepIndex,
+        contextDelta: step.contextDelta,
+        snowballTokens: Math.max(0, step.contextDelta * remainingSteps),
+        files: unboundedFiles,
+        hasSkillRead: step.hasSkillRead,
+      });
+    }
+    if (step.isCacheMiss) {
+      cacheDropSteps.push({
+        stepIndex: step.stepIndex,
+        cacheHitRate: step.cacheHitRate,
+        prevCacheHitRate: timeline[i - 1].cacheHitRate,
+        inputTokens: step.inputTokens,
+        isModelSwitch: step.isModelSwitch,
+        injectionTokens: step.injectionTokens,
+      });
+    }
+  }
+
+  spikeSteps.sort((a, b) => b.contextDelta - a.contextDelta);
+  const topSpikes = spikeSteps.slice(0, 5);
+
+  const drivers = [];
+  const levers = [];
+
+  if (initialFloorTokens >= 15000) {
+    drivers.push({
+      id: "initial-floor",
+      severity: initialFloorTokens >= 25000 ? "high" : "medium",
+      title: "High initial context floor",
+      summary: `Step 1 starts at ${initialFloorTokens.toLocaleString("en-US")} tokens before any file read (system prompt, tool schemas, rules, skill index).`,
+      tokensImpact: initialFloorTokens,
+      stepIndices: timeline.length > 0 ? [timeline[0].stepIndex] : [],
+    });
+  }
+
+  const skillReadSteps = unboundedReadSteps.filter((s) => s.hasSkillRead);
+  if (skillReadSteps.length > 0) {
+    const skillDelta = skillReadSteps.reduce(
+      (sum, s) => sum + s.contextDelta,
+      0,
+    );
+    const skillFiles = [
+      ...new Set(
+        skillReadSteps.flatMap((s) =>
+          s.files.filter((f) => /SKILL\.md$/i.test(f)),
+        ),
+      ),
+    ];
+    drivers.push({
+      id: "skill-reads",
+      severity: "medium",
+      title: "Full SKILL.md reads",
+      summary: `${skillFiles.join(", ") || "SKILL.md"} read in full (+${skillDelta.toLocaleString("en-US")} ctx tokens across ${skillReadSteps.length} step${skillReadSteps.length === 1 ? "" : "s"}).`,
+      tokensImpact: skillDelta,
+      stepIndices: skillReadSteps.map((s) => s.stepIndex),
+    });
+    levers.push(
+      "Avoid reading full SKILL.md files when rules or CLI --help already cover the needed commands; read only the relevant section.",
+    );
+  }
+
+  const nonSkillUnbounded = unboundedReadSteps.filter((s) =>
+    s.files.some((f) => !/SKILL\.md$/i.test(f)),
+  );
+  if (nonSkillUnbounded.length > 0) {
+    const deltaSum = nonSkillUnbounded.reduce(
+      (sum, s) => sum + s.contextDelta,
+      0,
+    );
+    const snowballSum = nonSkillUnbounded.reduce(
+      (sum, s) => sum + s.snowballTokens,
+      0,
+    );
+    const fileList = [
+      ...new Set(
+        nonSkillUnbounded.flatMap((s) =>
+          s.files.filter((f) => !/SKILL\.md$/i.test(f)),
+        ),
+      ),
+    ].slice(0, 6);
+    drivers.push({
+      id: "unbounded-reads",
+      severity: deltaSum >= 15000 ? "high" : "medium",
+      title: "Unbounded read_file calls",
+      summary: `${nonSkillUnbounded.length} step(s) read full files without StartLine/EndLine (${fileList.join(", ")}), adding +${deltaSum.toLocaleString("en-US")} ctx (~${snowballSum.toLocaleString("en-US")} snowball tokens re-sent).`,
+      tokensImpact: deltaSum,
+      stepIndices: nonSkillUnbounded.map((s) => s.stepIndex),
+    });
+    levers.push(
+      "Use rg -n to locate symbols first, then read_file with StartLine/EndLine (80–120 lines) instead of full-file reads.",
+    );
+  }
+
+  if (topSpikes.length > 0 && nonSkillUnbounded.length === 0) {
+    const top = topSpikes[0];
+    drivers.push({
+      id: "growth-spikes",
+      severity: top.contextDelta >= 15000 ? "high" : "medium",
+      title: "Large step context spikes",
+      summary: `Peak growth at Step ${top.stepIndex} (+${top.contextDelta.toLocaleString("en-US")} ctx, ~${top.snowballTokens.toLocaleString("en-US")} snowball tokens over ${top.remainingSteps} later steps).`,
+      tokensImpact: top.contextDelta,
+      stepIndices: topSpikes.map((s) => s.stepIndex),
+    });
+    levers.push(
+      "Delegate broad multi-file exploration to a lightweight research subagent returning a compact summary.",
+    );
+  } else if (nonSkillUnbounded.length >= 2) {
+    levers.push(
+      "Delegate broad multi-file exploration to a lightweight research subagent returning a compact summary.",
+    );
+  }
+
+  if (cacheDropSteps.length > 0) {
+    const totalUncached = cacheDropSteps.reduce(
+      (sum, s) => sum + s.inputTokens,
+      0,
+    );
+    const hadModelSwitch = cacheDropSteps.some((s) => s.isModelSwitch);
+    drivers.push({
+      id: "cache-drops",
+      severity: "high",
+      title: hadModelSwitch
+        ? "Cache invalidation & model switch"
+        : "Prompt cache invalidation",
+      summary: `${cacheDropSteps.length} step(s) lost prompt cache (${totalUncached.toLocaleString("en-US")} uncached input tokens)${hadModelSwitch ? ", including a model switch" : ""}.`,
+      tokensImpact: totalUncached,
+      stepIndices: cacheDropSteps.map((s) => s.stepIndex),
+    });
+    if (hadModelSwitch) {
+      levers.push(
+        "Avoid switching models mid-session once context is large, as it forces a full 0%-cache recomputation.",
+      );
+    }
+  }
+
+  return {
+    initialFloorTokens,
+    avgPositiveDelta,
+    spikeThreshold,
+    topSpikes,
+    unboundedReadSteps,
+    cacheDropSteps,
+    drivers,
+    levers: [...new Set(levers)],
   };
 }
 
@@ -1031,7 +1370,7 @@ export function collectContextSources(
   const pluginsRoot = join(configRoot, "plugins");
   const warnings = [];
 
-  const pluginDirs = safeReaddir(pluginsRoot, warnings);
+  const pluginDirs = safeReaddir(pluginsRoot, warnings, { dirsOnly: true });
 
   const rules = [];
   const ruleCandidates = [
@@ -1117,7 +1456,7 @@ export function collectContextSources(
   }
 
   for (const [rootDir, scope] of skillRoots) {
-    for (const dirName of safeReaddir(rootDir, warnings)) {
+    for (const dirName of safeReaddir(rootDir, warnings, { dirsOnly: true })) {
       const skillFile = join(rootDir, dirName, "SKILL.md");
       const md = readOptionalFile(skillFile, warnings);
       if (md === null) continue;

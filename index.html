@@ -113,16 +113,16 @@
             Overview
           </button>
           <button
-            id="tab-btn-tools"
+            id="tab-btn-steps"
             type="button"
             role="tab"
             class="tab"
-            data-tab="tools"
-            aria-controls="tab-tools"
+            data-tab="steps"
+            aria-controls="tab-steps"
             aria-selected="false"
             tabindex="-1"
           >
-            Tools <span id="tab-tools-count" class="tab-num">0</span>
+            Steps <span id="tab-steps-count" class="tab-num">0</span>
           </button>
           <button
             id="tab-btn-subagents"
@@ -147,18 +147,6 @@
             tabindex="-1"
           >
             System <span id="tab-system-count" class="tab-num">0</span>
-          </button>
-          <button
-            id="tab-btn-conversations"
-            type="button"
-            role="tab"
-            class="tab"
-            data-tab="conversations"
-            aria-controls="tab-conversations"
-            aria-selected="false"
-            tabindex="-1"
-          >
-            Chats <span id="tab-convs-count" class="tab-num">0</span>
           </button>
         </nav>
       </header>
@@ -261,6 +249,25 @@
 
           <section class="section">
             <div class="section-head">
+              <h2 class="section-title">Session metadata</h2>
+              <span id="cs-status" class="muted-inline"
+                >ConversationService</span
+              >
+            </div>
+            <dl id="meta-list" class="meta-list"></dl>
+          </section>
+        </section>
+
+        <section
+          id="tab-steps"
+          class="tab-panel"
+          role="tabpanel"
+          aria-labelledby="tab-btn-steps"
+          tabindex="0"
+          hidden
+        >
+          <section class="section">
+            <div class="section-head">
               <h2 class="section-title">Context growth per step</h2>
               <span id="chart-steps-label" class="muted-inline">0 steps</span>
             </div>
@@ -289,30 +296,41 @@
 
           <section class="section">
             <div class="section-head">
-              <h2 class="section-title">Session metadata</h2>
-              <span id="cs-status" class="muted-inline"
-                >ConversationService</span
+              <h2 class="section-title">Growth drivers &amp; levers</h2>
+              <span id="steps-drivers-count" class="muted-inline"
+                >0 drivers</span
               >
             </div>
-            <dl id="meta-list" class="meta-list"></dl>
+            <div id="steps-drivers-list" class="flat-list">
+              <p class="empty-note">Waiting for planner steps…</p>
+            </div>
+            <div id="steps-levers-box" class="levers-box hidden">
+              <div class="levers-head">
+                <span class="levers-title">Recommendations</span>
+                <span class="levers-sub">Based on detected growth drivers</span>
+              </div>
+              <ul id="steps-levers-list" class="levers-list"></ul>
+            </div>
           </section>
-        </section>
 
-        <section
-          id="tab-tools"
-          class="tab-panel"
-          role="tabpanel"
-          aria-labelledby="tab-btn-tools"
-          tabindex="0"
-          hidden
-        >
           <section class="section">
             <div class="section-head">
-              <h2 class="section-title">Tool breakdown</h2>
-              <span id="tools-total-label" class="muted-inline">0 calls</span>
+              <h2 class="section-title">Context growth by step</h2>
+              <span id="steps-summary" class="muted-inline">0 steps</span>
             </div>
-            <div id="tools-list" class="bar-list">
-              <p class="empty-note">No tool calls recorded yet.</p>
+            <div id="steps-filters" class="inj-controls hidden">
+              <div
+                id="steps-filter-chips"
+                class="chip-row"
+                role="group"
+                aria-label="Filter steps"
+              ></div>
+              <button id="steps-toggle-all" type="button" class="text-btn">
+                Expand all
+              </button>
+            </div>
+            <div id="steps-list" class="flat-list">
+              <p class="empty-note">No planner steps recorded yet.</p>
             </div>
           </section>
         </section>
@@ -373,60 +391,6 @@
             </div>
             <div id="sys-injections-list" class="flat-list">
               <p class="empty-note">No system injections recorded.</p>
-            </div>
-          </section>
-
-          <section class="section">
-            <div class="section-head">
-              <h2 class="section-title">Active rules</h2>
-              <span id="sys-rules-count" class="muted-inline">0</span>
-            </div>
-            <div id="sys-rules-list" class="flat-list">
-              <p class="empty-note">No rule files found.</p>
-            </div>
-          </section>
-
-          <section class="section">
-            <div class="section-head">
-              <h2 class="section-title">Skills &amp; MCP servers</h2>
-              <span id="sys-sources-summary" class="muted-inline"
-                >0 skills, 0 MCP</span
-              >
-            </div>
-            <div id="sys-mcp-list" class="flat-list"></div>
-            <input
-              id="skills-search"
-              type="search"
-              class="search-input"
-              placeholder="Filter skills…"
-              aria-label="Filter skills"
-            />
-            <div id="sys-skills-list" class="flat-list"></div>
-          </section>
-        </section>
-
-        <section
-          id="tab-conversations"
-          class="tab-panel"
-          role="tabpanel"
-          aria-labelledby="tab-btn-conversations"
-          tabindex="0"
-          hidden
-        >
-          <section class="section">
-            <div class="section-head">
-              <h2 class="section-title">Recent conversations</h2>
-              <span id="convs-source" class="muted-inline"></span>
-            </div>
-            <input
-              id="convs-search"
-              type="search"
-              class="search-input"
-              placeholder="Filter conversations…"
-              aria-label="Filter conversations"
-            />
-            <div id="convs-list" class="flat-list">
-              <p class="empty-note">Loading conversations…</p>
             </div>
           </section>
         </section>

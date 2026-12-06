@@ -1,23 +1,73 @@
-# Context & Metrics Sidecar for Antigravity
+<div align="center">
 
-An Antigravity `AUX_PANE` sidecar (`has_web_ui: true`) that collects and displays real-time conversation metrics:
+<img src="assets/icon.png" alt="Context & Metrics Icon" width="128" height="128" />
 
-- **Context Window & Tokens**: Current context size (`input_tokens + cache_read_tokens`), context usage percentage, cache hit rate, color-coded KPI metric cards, and per-step context growth chart with color legend (`Cache read` / `Uncached input`) and interactive hover tooltips.
-- **Usage Quota Gauges**: Live `LanguageServerService` (`GetUserStatus`) semi-circular gauges showing remaining model quotas (grouped by model family without effort-level duplication, highlighting the active model) along with Prompt & Flow credits and reset countdowns.
-- **Conversation Metadata**: Live `ConversationService` (`GetConversation`, `ListConversations`) status, title, `runState`, and quick conversation switching.
-- **Tool Activity**: Breakdown of tool calls across the session.
-- **Subagents**: Child conversations and `invoke_subagent` invocations with drill-down inspection.
-- **System & Metadata Sources**: Initial context footprint estimate, active rules, skills, MCP servers, and color-coded collapsible system/metadata injections (`SYSTEM_MESSAGE`, `ADDITIONAL_METADATA`, `USER_SETTINGS_CHANGE`) with persistent expand/collapse state across polling refreshes.
+# Context & Metrics
 
-## Files
+**See every token, catch every context spike, and stay ahead of your quotas — live inside Antigravity.**
 
-- `./sidecar.json` — Antigravity sidecar manifest (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`).
-- `./main.mjs` — `SidecarApp` (`sidecar_sdk`) backend with standalone HTTP fallback (`--standalone`).
-- `./metrics_collector.mjs` — Transcript parser, `brain/` scanner, `ConversationService` client, and `LanguageServerService` (`GetUserStatus`) quota collector.
-- `./test/metrics_collector.test.mjs`, `./test/main.test.mjs` — Unit and standalone HTTP integration tests.
-- `./index.html`, `./styles.css`, `./app.js` — Theme-aware web UI for the Antigravity side pane.
+[![License](https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge)](LICENSE)
+[![Node.js](https://img.shields.io/badge/Node.js-ESM-339933.svg?style=for-the-badge&logo=nodedotjs&logoColor=white)](package.json)
+[![Antigravity Sidecar](https://img.shields.io/badge/Antigravity-AUX__PANE%20Sidecar-6366f1.svg?style=for-the-badge)](sidecar.json)
 
-## Installation as an Antigravity Sidecar
+</div>
+
+## Why Context & Metrics?
+
+Long AI coding sessions fail silently when the context window bloats, prompt caching breaks, or model quotas run dry mid-task. Without live visibility, you are flying blind—unable to tell which `read_file` call triggered a token snowball, why cache hit rates dropped, or how much runway remains.
+
+**Context & Metrics** brings real-time observability directly into Antigravity's `AUX_PANE` (`has_web_ui: true`)—or any browser via `--standalone`—turning raw transcripts, `LanguageServerService` quotas, and `ConversationService` state into an actionable, four-tab telemetry console.
+
+### Contents
+
+- [Four Focused Views](#four-focused-views)
+- [Designed Differently](#designed-differently)
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Configuration](#configuration)
+- [Testing](#testing)
+- [Project Structure](#project-structure)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Four Focused Views
+
+### 1. Overview — Session Health at a Glance
+
+- **Live Context Window Gauge**: Track current context size (`input_tokens + cache_read_tokens`), saturation alerts, cache hit rate, and a segmented bar breaking down `Cache read`, `Uncached input`, `Last output`, and `Thinking` tokens.
+- **Session KPIs**: Monitor total tokens (in/out), cumulative cache reads, user/model turns, planner steps, tool calls, and elapsed time.
+- **Usage Quota Gauges**: View live `LanguageServerService` (`GetUserStatus`) semi-circular gauges grouped cleanly by model family (no effort-level clutter, with your active model highlighted), alongside Prompt & Flow credits and reset countdowns.
+- **Conversation Switching & Overrides**: Switch between discovered conversations, inspect `ConversationService` metadata (`GetConversation`, `ListConversations`), copy raw metrics JSON, or override the context limit (`Auto`, `128k`, `200k`, `1M`, `2M`).
+
+### 2. Steps — Pinpoint Context Growth & Optimize
+
+- **Per-Step Context Growth Chart**: Interactive SVG stacked bar chart (`Cache read` vs `Uncached input`) with `Compaction` and `Model switch` markers and hover tooltips.
+- **Growth Drivers & Recommendations**: Automatic root-cause analysis detects high initial context floors, full `SKILL.md` reads, unbounded `read_file` calls, large step spikes (with snowball token estimates), and prompt cache invalidations—paired with concrete optimization levers.
+- **Filterable Step Breakdown**: Filter steps by `All`, `Spikes`, `Cache drops`, or `Unbounded reads`, expand steps to inspect token deltas, and trace the exact incoming tool results (`read_file` line ranges vs full-file reads) that caused each jump.
+
+### 3. Subagents — Trace Delegated Work
+
+- **Child Conversations & `invoke_subagent` Calls**: View live child conversations (`Running` / `Idle`, model, context size, tool count) alongside transcript-level `invoke_subagent` invocations.
+- **One-Click Drill-Down**: Click any child conversation to inspect its own metrics, then jump right back with `← Back to parent`.
+
+### 4. System — Audit Initial Footprint & Injections
+
+- **Initial Context Footprint**: Estimate your Step 1 baseline across base system & tool schemas, initial user prompt, and Step 1 input tokens.
+- **System & Metadata Injections**: Filter and inspect collapsible injections (`SYSTEM_MESSAGE`, `ADDITIONAL_METADATA`, `USER_SETTINGS_CHANGE`, and more) with token estimates, persistent expand/collapse state across refreshes, and configuration/JSON warning banners.
+
+## Designed Differently
+
+- **Zero External Runtime Dependencies**: Built purely on Node.js built-in modules (`node:fs`, `node:http`, `node:path`, `node:url`) in standalone mode and `sidecar_sdk` inside Antigravity, with automatic fallback to the standalone HTTP server when `sidecar_sdk` is absent.
+- **Read-Only & Local-First**: Reads local transcripts, `brain/` directories, and local Antigravity services without mutating conversation state.
+- **Fast, Adaptive & Hardened**: Features adaptive polling, in-place DOM updates, theme-aware styling, static asset caching (`mtimeMs` + size), `conversationId` validation, and strict `/api/*` headers (`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`).
+
+## Prerequisites
+
+- **Node.js** with native ES modules (`"type": "module"`) and `node:test` runner support (no `npm install` required)
+- **Antigravity** (required for `AUX_PANE` sidecar mode; optional for `--standalone` local preview)
+
+## Installation
 
 1. Symlink this directory into `~/.gemini/config/sidecars/context_metrics`:
 
@@ -38,16 +88,68 @@ An Antigravity `AUX_PANE` sidecar (`has_web_ui: true`) that collects and display
    }
    ```
 
-## Local Testing
+## Usage
 
-Run unit tests:
+Run the standalone HTTP server for local preview (listens on `http://127.0.0.1:43210` by default):
+
+```bash
+node main.mjs --standalone
+```
+
+Available HTTP endpoints in standalone and sidecar modes:
+
+- `GET /` (or `/index.html`): Theme-aware web UI for the Antigravity side pane.
+- `GET /api/metrics`: Returns collected metrics for the active or requested `conversationId` (supports `contextLimit` override and `refresh=1`).
+- `GET /api/conversations`: Lists discovered conversations across `brain/` and `ConversationService`.
+
+## Configuration
+
+| Variable                          | Description                                                       | Default       |
+| --------------------------------- | ----------------------------------------------------------------- | ------------- |
+| `PORT`                            | HTTP port for `--standalone` mode                                 | `43210`       |
+| `ANTIGRAVITY_CONVERSATION_ID`     | Default conversation ID in `--standalone` mode                    | `""`          |
+| `ANTIGRAVITY_EXECUTABLE_DATA_DIR` | Sidecar data directory injected by Antigravity to locate `brain/` | Auto-detected |
+| `ANTIGRAVITY_LS_ADDRESS`          | Language Server Connect endpoint injected by Antigravity          | —             |
+| `ANTIGRAVITY_CSRF_TOKEN`          | Language Server CSRF token injected by Antigravity                | —             |
+
+## Testing
+
+Run the unit and standalone HTTP integration test suite:
 
 ```bash
 npm test
 ```
 
-Run standalone HTTP server for local preview:
+## Project Structure
 
-```bash
-node main.mjs --standalone
+```text
+gravity_pie_v2/
+├── assets/
+│   └── icon.png              # Plugin identification icon
+├── sidecar.json              # Antigravity sidecar manifest (AUX_PANE)
+├── main.mjs                  # SidecarApp backend and standalone HTTP server
+├── metrics_collector.mjs     # Transcript parser, brain/ scanner, and service clients
+├── index.html                # Sidecar web UI markup
+├── styles.css                # Theme-aware sidecar styles
+├── app.js                    # Client-side dashboard, charts, and polling logic
+├── package.json              # ESM manifest and test script
+├── LICENSE                   # MIT license
+├── README.md                 # Project documentation
+└── test/                     # Unit and HTTP integration tests
+    ├── main.test.mjs
+    └── metrics_collector.test.mjs
 ```
+
+## Contributing
+
+Contributions are welcome. Open an issue or submit a pull request, and run `npm test` before pushing to verify all unit and HTTP integration tests pass.
+
+## License
+
+Distributed under the MIT license. See [LICENSE](LICENSE) for details.
+
+<div align="center">
+
+**[Get Started](#installation)** · **[Configuration](#configuration)** · **[License](LICENSE)**
+
+</div>
