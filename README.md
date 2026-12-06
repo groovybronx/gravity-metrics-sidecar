@@ -91,13 +91,31 @@ Long AI coding sessions fail silently when the context window bloats, prompt cac
 - **Read-Only & Local-First**: Reads local transcripts, `brain/` directories, and local Antigravity services without mutating conversation state.
 - **Fast, Adaptive & Hardened**: Features adaptive polling, in-place DOM updates, theme-aware styling, static asset caching (`mtimeMs` + size), `conversationId` validation, and strict `/api/*` headers (`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`).
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
-    <img alt="Context & Metrics local telemetry architecture" src="assets/architecture-dark.svg" />
-  </picture>
-</p>
+```mermaid
+flowchart TD
+    subgraph SOURCES["1. Local Data Sources"]
+        direction TB
+        FILES[("Transcripts & brain/ files\n(read-only)")]
+        SERVICES(["Antigravity Services\n(Quotas & Conversations)"])
+    end
+
+    COLLECTOR["2. Metrics Collector (metrics_collector.mjs)\nParses steps, cache hits, spikes & subagents"]
+    SERVER["3. Local Server (main.mjs)\nAntigravity Sidecar or HTTP :43210"]
+    UI(["4. 4-Tab Web UI\nOverview · Steps · Subagents · System"])
+
+    FILES --> COLLECTOR
+    SERVICES --> COLLECTOR
+    COLLECTOR -->|"JSON API (/api/metrics)"| SERVER
+    SERVER -->|"Live polling"| UI
+
+    classDef source fill:#1e3a5f,stroke:#3b82f6,color:#f8fafc
+    classDef backend fill:#312e81,stroke:#6366f1,color:#f8fafc
+    classDef ui fill:#064e3b,stroke:#10b981,color:#f8fafc
+
+    class FILES,SERVICES source
+    class COLLECTOR,SERVER backend
+    class UI ui
+```
 
 ## Prerequisites
 
