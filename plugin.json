@@ -1,5 +1,8 @@
 {
   "name": "context-metrics",
+  "displayName": "Context & Metrics",
+  "description": "Real-time context window usage, token breakdown, cache analysis, subagents, and quota telemetry.",
+  "logo": "assets/icon.png",
   "author": "groovybronx",
   "homepage": "https://github.com/groovybronx/gravity-metrics-sidecar",
   "repository": {
