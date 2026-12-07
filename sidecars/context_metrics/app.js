@@ -1066,6 +1066,13 @@ function renderSteps(metrics) {
         "tokens",
       ]);
     }
+    if (step.contextDelta > 0 && step.unattributedTokens > 0) {
+      breakdownItems.push([
+        "Other",
+        `~${formatCompact(step.unattributedTokens)}`,
+        "tokens",
+      ]);
+    }
 
     for (const [label, value, tone] of breakdownItems) {
       const chip = document.createElement("span");
@@ -1089,7 +1096,7 @@ function renderSteps(metrics) {
     if (causedTools.length > 0) {
       const toolsTitle = document.createElement("div");
       toolsTitle.className = "step-subhead";
-      toolsTitle.textContent = "Incoming tool results causing this step:";
+      toolsTitle.textContent = "Previous step tools (correlated):";
       body.appendChild(toolsTitle);
 
       const ul = document.createElement("ul");

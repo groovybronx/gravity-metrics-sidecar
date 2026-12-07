@@ -793,3 +793,63 @@ test("collectConversationMetrics deduplicates concurrent in-flight calls unless 
     resetCachesForTest();
   }
 });
+
+test("parseTranscriptMetrics separates measured delta, estimated tool/injection tokens, and unattributedTokens", () => {
+  const lines = [
+    JSON.stringify({
+      step_index: 0,
+      type: "PLANNER_RESPONSE",
+      model: "gemini-4-neon-high",
+      input_tokens: 10000,
+      cache_read_tokens: 0,
+      output_tokens: 100,
+      tool_calls: [
+        {
+          name: "read_file",
+          args: { Path: '"/src/app.ts"' },
+        },
+      ],
+    }),
+    // 8000 chars = 2000 estimated tool output tokens
+    JSON.stringify({
+      step_index: 1,
+      type: "GENERIC",
+      content: "a".repeat(8000),
+    }),
+    // 6000 chars = 1500 estimated injection tokens
+    JSON.stringify({
+      step_index: 2,
+      type: "SYSTEM_MESSAGE",
+      content: "b".repeat(6000),
+    }),
+    // Total delta = +7000 (2000 tool + 1500 injection + 3500 unattributed)
+    JSON.stringify({
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      model: "gemini-4-neon-high",
+      input_tokens: 17000,
+      cache_read_tokens: 0,
+      output_tokens: 100,
+      tool_calls: [],
+    }),
+  ].join("\n");
+
+  const m = parseTranscriptMetrics(lines);
+  const step3 = m.timeline[1];
+  assert.equal(step3.contextDelta, 7000);
+  assert.equal(step3.unattributedTokens, 3500);
+  assert.deepEqual(step3.attribution, {
+    measuredDelta: 7000,
+    estimatedToolOutputTokens: 2000,
+    estimatedInjectionTokens: 1500,
+    estimatedUserTokens: 0,
+    unattributedTokens: 3500,
+    confidence: "medium",
+  });
+
+  const unboundedDriver = m.growthAnalysis.drivers.find(
+    (d) => d.id === "unbounded-reads",
+  );
+  assert.ok(unboundedDriver);
+  assert.equal(unboundedDriver.tokensImpact, 2000);
+});

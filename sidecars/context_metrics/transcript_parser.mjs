@@ -303,6 +303,11 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
         (t) => t.name === "read_file" && !t.bounded,
       );
       const hasSkillRead = causedByTools.some((t) => t.isSkillRead);
+      const toolOutputTokens = prev ? pendingToolOutputTokens : 0;
+      const injectionTokens = prev ? pendingInjectionTokens : 0;
+      const userTokens = prev ? pendingUserTokens : 0;
+      const explainedTokens = toolOutputTokens + injectionTokens + userTokens;
+      const unattributedTokens = prev ? contextDelta - explainedTokens : 0;
 
       timeline.push({
         stepIndex: entry.step_index ?? timeline.length,
@@ -320,9 +325,18 @@ export function parseTranscriptMetrics(rawContent, options = {}) {
         isCacheMiss,
         hasUnboundedRead,
         hasSkillRead,
-        toolOutputTokens: prev ? pendingToolOutputTokens : 0,
-        injectionTokens: prev ? pendingInjectionTokens : 0,
-        userTokens: prev ? pendingUserTokens : 0,
+        toolOutputTokens,
+        injectionTokens,
+        userTokens,
+        unattributedTokens,
+        attribution: {
+          measuredDelta: contextDelta,
+          estimatedToolOutputTokens: toolOutputTokens,
+          estimatedInjectionTokens: injectionTokens,
+          estimatedUserTokens: userTokens,
+          unattributedTokens,
+          confidence: explainedTokens > 0 ? "medium" : "low",
+        },
         causedByTools,
         toolCount: calls.length,
         tools: stepTools,
@@ -569,10 +583,15 @@ function buildGrowthAnalysis(timeline, firstPlannerInputTokens) {
       const unboundedFiles = step.causedByTools
         .filter((t) => t.name === "read_file" && !t.bounded)
         .map((t) => t.target);
+      const attributedTokens =
+        step.toolOutputTokens > 0
+          ? Math.min(step.contextDelta, step.toolOutputTokens)
+          : step.contextDelta;
       unboundedReadSteps.push({
         stepIndex: step.stepIndex,
         contextDelta: step.contextDelta,
-        snowballTokens: Math.max(0, step.contextDelta * remainingSteps),
+        attributedTokens,
+        snowballTokens: Math.max(0, attributedTokens * remainingSteps),
         files: unboundedFiles,
         hasSkillRead: step.hasSkillRead,
       });
@@ -616,7 +635,7 @@ function buildGrowthAnalysis(timeline, firstPlannerInputTokens) {
   const skillReadSteps = unboundedReadSteps.filter((s) => s.hasSkillRead);
   if (skillReadSteps.length > 0) {
     const skillDelta = skillReadSteps.reduce(
-      (sum, s) => sum + s.contextDelta,
+      (sum, s) => sum + s.attributedTokens,
       0,
     );
     const skillFiles = [
@@ -644,7 +663,7 @@ function buildGrowthAnalysis(timeline, firstPlannerInputTokens) {
   );
   if (nonSkillUnbounded.length > 0) {
     const deltaSum = nonSkillUnbounded.reduce(
-      (sum, s) => sum + s.contextDelta,
+      (sum, s) => sum + s.attributedTokens,
       0,
     );
     const snowballSum = nonSkillUnbounded.reduce(
