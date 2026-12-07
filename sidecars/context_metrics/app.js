@@ -6,6 +6,7 @@ const state = {
   activeTab: "overview",
   timer: null,
   pollDelayMs: 8000,
+  consecutiveErrors: 0,
   pollCycle: 0,
   requestSeq: 0,
   conversations: [],
@@ -208,6 +209,7 @@ function renderContextAndKpis(metrics) {
 
   const { context, totals, timing } = metrics;
   const limit = context.contextLimit || 1_000_000;
+  const limitKnown = context.contextLimitKnown !== false;
   const cachePct = Math.min(
     100,
     (context.currentCacheReadTokens / limit) * 100,
@@ -217,15 +219,21 @@ function renderContextAndKpis(metrics) {
     (context.currentInputTokens / limit) * 100,
   );
 
-  el("ctx-percent").textContent = `${context.contextUsagePercent.toFixed(1)}%`;
+  el("ctx-percent").textContent = limitKnown
+    ? `${context.contextUsagePercent.toFixed(1)}%`
+    : `~${context.contextUsagePercent.toFixed(1)}% (est.)`;
   el("ctx-bar-cache").style.width = `${cachePct.toFixed(2)}%`;
   el("ctx-bar-input").style.width = `${inputPct.toFixed(2)}%`;
-  el("ctx-ratio").textContent =
-    `${formatNumber(context.currentContextTokens)} / ${formatNumber(limit)}`;
+  el("ctx-ratio").textContent = limitKnown
+    ? `${formatNumber(context.currentContextTokens)} / ${formatNumber(limit)}`
+    : `${formatNumber(context.currentContextTokens)} / ~${formatNumber(limit)} (est.)`;
   el("cache-hit").textContent = `Cache hit ${totals.cacheHitRate}%`;
 
   heroEl.classList.remove("is-warning", "is-danger");
-  if (context.isOverLimit || context.contextUsagePercent >= 95) {
+  if (!limitKnown) {
+    satBadge.className = "saturation-badge hidden";
+    satBadge.textContent = "";
+  } else if (context.isOverLimit || context.contextUsagePercent >= 95) {
     heroEl.classList.add("is-danger");
     satBadge.className = "saturation-badge saturation-badge--danger";
     satBadge.textContent = context.isOverLimit
@@ -1515,6 +1523,7 @@ async function refreshAll({
     if (metricsRes.status === "fulfilled") {
       const snapshot = metricsRes.value;
       state.lastSnapshot = snapshot;
+      state.consecutiveErrors = 0;
 
       const rs = snapshot.conversationService?.conversation?.state?.runState;
       state.pollDelayMs =
@@ -1538,6 +1547,11 @@ async function refreshAll({
         banner.classList.add("hidden");
       }
     } else {
+      state.consecutiveErrors += 1;
+      state.pollDelayMs = Math.min(
+        30_000,
+        2000 * 2 ** (state.consecutiveErrors - 1),
+      );
       const err = metricsRes.reason;
       banner.textContent = `Failed to load metrics: ${err instanceof Error ? err.message : String(err)}`;
       banner.classList.remove("hidden");

@@ -9,12 +9,12 @@ import {
 } from "../sidecars/context_metrics/main.mjs";
 import { resetCachesForTest } from "../sidecars/context_metrics/metrics_collector.mjs";
 
-function invokeServer(server, method, url) {
+function invokeServer(server, method, url, headersOverride = {}) {
   return new Promise((resolve) => {
     const req = new EventEmitter();
     req.method = method;
     req.url = url;
-    req.headers = {};
+    req.headers = { host: "127.0.0.1:43210", ...headersOverride };
 
     const headers = new Map();
     const chunks = [];
@@ -135,4 +135,31 @@ test("createStandaloneServer enforces GET-only, validates conversationId, and se
   assert.equal(convsRes.headers.get("x-content-type-options"), "nosniff");
   const convsJson = convsRes.json();
   assert.ok(Array.isArray(convsJson.conversations));
+});
+
+test("createStandaloneServer rejects non-local Host and Origin headers with 403", async () => {
+  const server = createStandaloneServer();
+
+  const badHost = await invokeServer(server, "GET", "/api/conversations", {
+    host: "evil.example:43210",
+  });
+  assert.equal(badHost.status, 403);
+  assert.deepEqual(badHost.json(), { error: "Forbidden" });
+
+  const missingHost = await invokeServer(server, "GET", "/api/conversations", {
+    host: undefined,
+  });
+  assert.equal(missingHost.status, 403);
+
+  const badOrigin = await invokeServer(server, "GET", "/api/conversations", {
+    host: "127.0.0.1:43210",
+    origin: "https://evil.example",
+  });
+  assert.equal(badOrigin.status, 403);
+
+  const validLocalhost = await invokeServer(server, "GET", "/styles.css", {
+    host: "localhost:43210",
+    origin: "http://localhost:43210",
+  });
+  assert.equal(validLocalhost.status, 200);
 });

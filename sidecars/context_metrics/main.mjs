@@ -110,6 +110,40 @@ function sendResponse(
 }
 
 /**
+ * Validate that the HTTP Host header targets loopback only (DNS rebinding guard).
+ * @param {string | string[] | undefined} hostHeader
+ * @returns {boolean}
+ */
+export function isAllowedLocalHost(hostHeader) {
+  if (typeof hostHeader !== "string" || !hostHeader.trim()) return false;
+  return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(
+    hostHeader.trim(),
+  );
+}
+
+/**
+ * Validate that an Origin header, if present, is a local HTTP origin.
+ * @param {string | string[] | undefined} originHeader
+ * @returns {boolean}
+ */
+export function isAllowedLocalOrigin(originHeader) {
+  if (originHeader === undefined) return true;
+  if (typeof originHeader !== "string" || !originHeader.trim()) return false;
+  try {
+    const parsed = new URL(originHeader);
+    return (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "::1" ||
+        parsed.hostname === "[::1]")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Create the standalone HTTP server without binding to a port.
  * @returns {import("node:http").Server}
  */
@@ -119,6 +153,20 @@ export function createStandaloneServer() {
     const isApi = url.pathname.startsWith("/api/");
 
     try {
+      if (
+        !isAllowedLocalHost(req.headers?.host) ||
+        !isAllowedLocalOrigin(req.headers?.origin)
+      ) {
+        sendResponse(
+          res,
+          403,
+          "application/json; charset=utf-8",
+          JSON.stringify({ error: "Forbidden" }),
+          isApi,
+        );
+        return;
+      }
+
       if (req.method !== "GET") {
         sendResponse(
           res,

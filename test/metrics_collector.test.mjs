@@ -17,6 +17,7 @@ import {
   extractTaggedInjections,
   findAppDataDirs,
   inferContextLimit,
+  isKnownContextLimit,
   listBrainConversations,
   parseSkillFrontmatter,
   parseTranscriptMetrics,
@@ -660,17 +661,135 @@ test("parseTranscriptMetrics builds growthAnalysis drivers, levers, and per-step
   assert.equal(step3.causedByTools.length, 2);
   assert.equal(step3.causedByTools[0].bounded, false);
 
-  // Step 5 had bounded read from Step 3, plus model switch + cache miss
+  // Step 5 had bounded read from Step 3, plus model switch (not counted as cache miss)
   const step5 = m.timeline[2];
   assert.equal(step5.hasUnboundedRead, false);
   assert.equal(step5.isModelSwitch, true);
-  assert.equal(step5.isCacheMiss, true);
+  assert.equal(step5.isCacheMiss, false);
 
   const driverIds = m.growthAnalysis.drivers.map((d) => d.id);
   assert.ok(driverIds.includes("initial-floor"));
   assert.ok(driverIds.includes("skill-reads"));
   assert.ok(driverIds.includes("unbounded-reads"));
-  assert.ok(driverIds.includes("cache-drops"));
+  assert.ok(driverIds.includes("model-switches"));
+  assert.equal(driverIds.includes("cache-drops"), false);
   assert.ok(m.growthAnalysis.levers.length >= 3);
   assert.equal(m.growthAnalysis.topSpikes[0].snowballTokens, 8000);
+});
+
+test("isKnownContextLimit and contextLimitKnown flag unknown models without silent 1M certainty", () => {
+  assert.equal(isKnownContextLimit("gemini-4-hydrogen-medium"), true);
+  assert.equal(isKnownContextLimit("claude-3.7-sonnet"), true);
+  assert.equal(isKnownContextLimit("custom-unknown-model"), false);
+  assert.equal(isKnownContextLimit(null), false);
+
+  const makeLog = (model) =>
+    JSON.stringify({
+      step_index: 0,
+      type: "PLANNER_RESPONSE",
+      model,
+      input_tokens: 5000,
+      cache_read_tokens: 0,
+      output_tokens: 100,
+    });
+
+  const unknownRes = parseTranscriptMetrics(makeLog("custom-unknown-model"));
+  assert.equal(unknownRes.context.contextLimit, 1_000_000);
+  assert.equal(unknownRes.context.contextLimitKnown, false);
+
+  const overrideRes = parseTranscriptMetrics(makeLog("custom-unknown-model"), {
+    contextLimitOverride: 128_000,
+  });
+  assert.equal(overrideRes.context.contextLimit, 128_000);
+  assert.equal(overrideRes.context.contextLimitKnown, true);
+});
+
+test("parseTranscriptMetrics triggers isCacheMiss only on same-model non-compaction cache drops", () => {
+  const lines = [
+    JSON.stringify({
+      step_index: 0,
+      type: "PLANNER_RESPONSE",
+      model: "gemini-4-neon-high",
+      input_tokens: 12000,
+      cache_read_tokens: 0,
+      output_tokens: 100,
+    }),
+    // Compaction drop (>25% and >5000): should NOT be flagged as isCacheMiss
+    JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      model: "gemini-4-neon-high",
+      input_tokens: 5000,
+      cache_read_tokens: 0,
+      output_tokens: 100,
+    }),
+    // Grow back >= 10000 with cache
+    JSON.stringify({
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      model: "gemini-4-neon-high",
+      input_tokens: 2000,
+      cache_read_tokens: 12000,
+      output_tokens: 100,
+    }),
+    // Genuine cache miss on same model without compaction
+    JSON.stringify({
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      model: "gemini-4-neon-high",
+      input_tokens: 15000,
+      cache_read_tokens: 0,
+      output_tokens: 100,
+    }),
+  ].join("\n");
+
+  const m = parseTranscriptMetrics(lines);
+  assert.equal(m.timeline[1].isCompaction, true);
+  assert.equal(m.timeline[1].isCacheMiss, false);
+  assert.equal(m.timeline[3].isCompaction, false);
+  assert.equal(m.timeline[3].isModelSwitch, false);
+  assert.equal(m.timeline[3].isCacheMiss, true);
+  assert.ok(m.growthAnalysis.drivers.some((d) => d.id === "cache-drops"));
+});
+
+test("collectConversationMetrics deduplicates concurrent in-flight calls unless forceRefresh is true", async () => {
+  const origFetch = globalThis.fetch;
+  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  let userStatusCalls = 0;
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("GetUserStatus")) {
+      userStatusCalls += 1;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return new Response(JSON.stringify({ userStatus: {} }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  process.env.ANTIGRAVITY_LS_ADDRESS = "http://127.0.0.1:9999";
+  process.env.ANTIGRAVITY_CSRF_TOKEN = "tok";
+  resetCachesForTest();
+
+  try {
+    const [a, b] = await Promise.all([
+      collectConversationMetrics("", {}),
+      collectConversationMetrics("", {}),
+    ]);
+    assert.strictEqual(a, b);
+    assert.equal(userStatusCalls, 1);
+
+    // forceRefresh bypasses both userQuotaCache and in-flight sharing
+    await collectConversationMetrics("", { forceRefresh: true });
+    assert.equal(userStatusCalls, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+    if (prevToken === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevToken;
+    resetCachesForTest();
+  }
 });
